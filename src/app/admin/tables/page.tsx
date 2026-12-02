@@ -42,6 +42,8 @@ export default function TablesManagementPage() {
   const [editCapacity, setEditCapacity] = useState<number>(4);
   const [editFloor, setEditFloor] = useState<string>("Main Dining");
   const [updatingTable, setUpdatingTable] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [resettingTableId, setResettingTableId] = useState<string | number | null>(null);
 
   const [networkBaseUrl, setNetworkBaseUrl] = useState<string>(
     typeof window !== "undefined" ? window.location.origin : "http://10.117.226.228:3000"
@@ -69,18 +71,54 @@ export default function TablesManagementPage() {
     fetchTables();
   }, [fetchTables]);
 
-  const handleResetTable = async (tableId: string) => {
-    if (!confirm("Are you sure you want to mark this table Free / Available?")) return;
+  // Keep table occupancy synced with real-time order updates
+  useEffect(() => {
+    const handleUpdate = () => {
+      fetchTables();
+    };
+    window.addEventListener("admin:orderUpdate", handleUpdate);
+    window.addEventListener("app:refresh", handleUpdate);
+    return () => {
+      window.removeEventListener("admin:orderUpdate", handleUpdate);
+      window.removeEventListener("app:refresh", handleUpdate);
+    };
+  }, [fetchTables]);
+
+  const handleResetTable = async (tbl: {
+    id: number | string;
+    tableNumber: string;
+    capacity?: number;
+    activeOrdersCount?: number;
+    activeOrders?: unknown[];
+  }) => {
+    const activeCount = tbl.activeOrdersCount || (tbl.activeOrders?.length ?? 0);
+    const cap = tbl.capacity || 4;
+    const message =
+      activeCount > 0
+        ? `Reset ${tbl.tableNumber}? This will clear ${activeCount} active order(s), close open sessions, and free all ${cap} seats.`
+        : `Mark ${tbl.tableNumber} as Free / Available?`;
+
+    if (!confirm(message)) return;
 
     try {
-      await fetch("/api/admin/tables", {
+      setResettingTableId(tbl.id);
+      const res = await fetch("/api/admin/tables", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tableId, action: "RESET_TABLE" }),
+        body: JSON.stringify({ tableId: tbl.id, action: "RESET_TABLE" }),
       });
-      fetchTables();
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.error || "Failed to reset table");
+        return;
+      }
+      await fetchTables();
+      window.dispatchEvent(new CustomEvent("admin:orderUpdate"));
     } catch (err) {
       console.error("Failed to reset table:", err);
+      alert("Failed to reset table. Please try again.");
+    } finally {
+      setResettingTableId(null);
     }
   };
 
@@ -119,31 +157,47 @@ export default function TablesManagementPage() {
     setEditTableNumber(tbl.tableNumber || "");
     setEditCapacity(tbl.capacity || 4);
     setEditFloor(tbl.floor || "Main Dining");
+    setEditError(null);
   };
 
   const handleUpdateTable = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingTable) return;
 
+    const occupiedSeats = editingTable.occupiedSeats || 0;
+    const nextCap = Math.max(1, Number(editCapacity) || 4);
+    if (nextCap < occupiedSeats) {
+      setEditError(
+        `Cannot reduce capacity to ${nextCap} while ${occupiedSeats} seat(s) are occupied. Reset the table first.`
+      );
+      return;
+    }
+
     try {
       setUpdatingTable(true);
+      setEditError(null);
       const res = await fetch("/api/admin/tables", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           tableId: editingTable.id,
           tableNumber: editTableNumber.trim(),
-          capacity: Math.max(1, Number(editCapacity) || 4),
+          capacity: nextCap,
           floor: editFloor.trim(),
         }),
       });
+      const data = await res.json();
 
-      if (res.ok) {
-        setEditingTable(null);
-        fetchTables();
+      if (!res.ok) {
+        setEditError(data.error || "Failed to update table");
+        return;
       }
+
+      setEditingTable(null);
+      fetchTables();
     } catch (err) {
       console.error("Failed to update table:", err);
+      setEditError("Failed to update table");
     } finally {
       setUpdatingTable(false);
     }
@@ -169,7 +223,14 @@ export default function TablesManagementPage() {
   };
 
   const filteredTables = tables.filter((t) => {
+    const cap = t.capacity || 4;
+    const occupied = t.occupiedSeats || 0;
+    const available = t.availableSeats !== undefined ? t.availableSeats : Math.max(0, cap - occupied);
+    const isReserved = t.isReserved ?? (t.status === "RESERVED" && occupied === 0);
     if (filter === "ALL") return true;
+    if (filter === "AVAILABLE") return !isReserved && available > 0;
+    if (filter === "OCCUPIED") return !isReserved && (occupied > 0 || available === 0);
+    if (filter === "RESERVED") return isReserved;
     return t.status === filter;
   });
 
@@ -179,7 +240,7 @@ export default function TablesManagementPage() {
     <div className="space-y-6">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-[#E5E2D9] pb-4">
-        <div>
+        <div className="min-w-0">
           <h2 className="text-2xl font-black text-[#171717] tracking-tight">
             Tables & Seat Capacities
           </h2>
@@ -188,7 +249,7 @@ export default function TablesManagementPage() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
           <button
             onClick={fetchTables}
             className="p-2 rounded-xl bg-white border border-[#E5E2D9] hover:bg-stone-50 text-[#6B7280] transition"
@@ -202,17 +263,17 @@ export default function TablesManagementPage() {
               setManualOrderTableId(null);
               setShowManualOrderModal(true);
             }}
-            className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#12372A] to-[#1e5843] hover:from-[#0d281e] hover:to-[#174635] active:scale-98 text-white text-xs font-black shadow-xs flex items-center gap-1.5 transition cursor-pointer"
+            className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#12372A] to-[#1e5843] hover:from-[#0d281e] hover:to-[#174635] active:scale-98 text-white text-xs font-black shadow-xs flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
           >
-            <UtensilsCrossed className="w-3.5 h-3.5 text-[#C9A227]" />
+            <UtensilsCrossed className="w-3.5 h-3.5 text-[#C9A227] shrink-0" />
             <span>New Order</span>
           </button>
 
           <button
             onClick={() => setShowAddModal(true)}
-            className="px-4 py-2 rounded-xl bg-white border border-[#E5E2D9] hover:bg-stone-50 text-[#171717] active:scale-98 text-xs font-bold shadow-2xs flex items-center gap-1.5 transition cursor-pointer"
+            className="px-4 py-2 rounded-xl bg-white border border-[#E5E2D9] hover:bg-stone-50 text-[#171717] active:scale-98 text-xs font-bold shadow-2xs flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
           >
-            <Plus className="w-3.5 h-3.5 text-[#12372A]" />
+            <Plus className="w-3.5 h-3.5 text-[#12372A] shrink-0" />
             <span>Add Table</span>
           </button>
         </div>
@@ -236,71 +297,84 @@ export default function TablesManagementPage() {
       </div>
 
       {/* Tables Grid */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 items-stretch">
         {filteredTables.map((tbl) => {
           const cap = tbl.capacity || 4;
           const occupied = tbl.occupiedSeats || 0;
           const available = tbl.availableSeats !== undefined ? tbl.availableSeats : Math.max(0, cap - occupied);
-          const isFull = available === 0 || tbl.status === "OCCUPIED";
-          const isShared = occupied > 0 && available > 0;
+          const isReserved = tbl.isReserved ?? (tbl.status === "RESERVED" && occupied === 0);
+          const isFull = tbl.isFull ?? (!isReserved && available === 0);
+          const isShared = tbl.isShared ?? (!isReserved && occupied > 0 && available > 0);
           const activeOrders = tbl.activeOrders || (tbl.activeOrder ? [tbl.activeOrder] : []);
+          const needsReset = occupied > 0 || activeOrders.length > 0 || isFull || isReserved || tbl.status !== "AVAILABLE";
+          const isResetting = resettingTableId === tbl.id;
 
           return (
             <div
               key={tbl.id}
-              className={`bg-white rounded-3xl p-5 border-2 transition-all space-y-3.5 shadow-2xs hover:shadow-md ${
+              className={`bg-white rounded-3xl p-4 sm:p-5 border-2 transition-all flex flex-col gap-3.5 h-full min-w-0 overflow-hidden shadow-2xs hover:shadow-md ${
                 isFull
                   ? "border-red-200 hover:border-red-400"
                   : isShared
                   ? "border-amber-200 hover:border-amber-400"
+                  : isReserved
+                  ? "border-slate-300 hover:border-slate-400"
                   : "border-[#E5E2D9] hover:border-[#12372A]/40"
               }`}
             >
               {/* Card top */}
-              <div className="flex items-start justify-between">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h3 className="text-xl font-black text-[#171717]">
+              <div className="flex items-start justify-between gap-2 shrink-0">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <h3 className="text-xl font-black text-[#171717] truncate">
                       {tbl.tableNumber}
                     </h3>
                     <button
                       onClick={() => openEditModal(tbl)}
-                      className="p-1 rounded-lg hover:bg-stone-100 text-[#6B7280] hover:text-[#12372A] transition"
+                      className="p-1 rounded-lg hover:bg-stone-100 text-[#6B7280] hover:text-[#12372A] transition shrink-0"
                       title="Edit Seat Capacity"
                     >
                       <Pencil className="w-3 h-3" />
                     </button>
                   </div>
-                  <span className="text-[11px] text-[#6B7280] flex items-center gap-1.5 mt-0.5">
-                    <span>{tbl.floor}</span>
+                  <div className="text-[11px] text-[#6B7280] flex items-center flex-wrap gap-x-1.5 gap-y-0.5 mt-0.5">
+                    <span className="truncate max-w-full">{tbl.floor}</span>
                     <span>·</span>
-                    <strong className="text-[#12372A] font-extrabold">{cap} Seats Capacity</strong>
-                  </span>
+                    <strong className="text-[#12372A] font-extrabold whitespace-nowrap">{cap} Seats Capacity</strong>
+                  </div>
                 </div>
 
                 <span
-                  className={`px-2.5 py-1 rounded-full text-[10px] font-extrabold uppercase tracking-wider flex items-center gap-1.5 ${
+                  className={`px-2.5 py-1 rounded-full text-[10px] font-extrabold uppercase tracking-wider inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap ${
                     isFull
                       ? "bg-red-50 text-red-700 border border-red-200"
                       : isShared
                       ? "bg-amber-50 text-amber-800 border border-amber-200"
+                      : isReserved
+                      ? "bg-slate-100 text-slate-700 border border-slate-300"
                       : "bg-emerald-50 text-emerald-700 border border-emerald-200"
                   }`}
                 >
                   <span
-                    className={`w-1.5 h-1.5 rounded-full ${
-                      isFull ? "bg-red-500" : isShared ? "bg-amber-500" : "bg-emerald-500"
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      isFull ? "bg-red-500" : isShared ? "bg-amber-500" : isReserved ? "bg-slate-500" : "bg-emerald-500"
                     }`}
                   />
-                  <span>{isFull ? "Full" : isShared ? "Shared" : "Free"}</span>
+                  <span>
+                    {isFull ? "Full" : isShared ? `${available} Free` : isReserved ? "Reserved" : "Free"}
+                  </span>
                 </span>
               </div>
 
               {/* Seat occupancy bar */}
-              <div>
-                <div className="flex items-center justify-between text-[11px] font-bold text-[#6B7280] mb-1">
-                  <span>Seats Occupied</span>
-                  <span className={isFull ? "text-red-700 font-extrabold" : isShared ? "text-amber-700 font-extrabold" : "text-emerald-700 font-extrabold"}>
+              <div className="shrink-0">
+                <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-[#6B7280] mb-1">
+                  <span className="truncate">Seats Occupied</span>
+                  <span
+                    className={`whitespace-nowrap shrink-0 ${
+                      isFull ? "text-red-700 font-extrabold" : isShared ? "text-amber-700 font-extrabold" : "text-emerald-700 font-extrabold"
+                    }`}
+                  >
                     {occupied} / {cap} ({available} free)
                   </span>
                 </div>
@@ -315,81 +389,85 @@ export default function TablesManagementPage() {
               </div>
 
               {/* Active Orders snippet */}
-              {activeOrders.length > 0 ? (
-                <div className="space-y-1.5 max-h-36 overflow-y-auto">
-                  {activeOrders.map((ord: any) => (
-                    <div key={ord.id} className="bg-[#FAF9F6] rounded-2xl p-2.5 border border-[#E5E2D9] space-y-1 text-xs">
-                      <div className="flex items-center justify-between">
-                        <span className="font-bold text-[#171717]">#{ord.orderNumber}</span>
-                        <span className="text-[10px] font-bold text-amber-900 bg-amber-100 px-1.5 py-0.5 rounded flex items-center gap-1">
-                          <Users className="w-2.5 h-2.5 text-amber-700" />
-                          <span>{ord.guestCount || 1} {ord.guestCount === 1 ? "Guest" : "Guests"}</span>
-                        </span>
+              <div className="flex-1 min-h-0 flex flex-col">
+                {activeOrders.length > 0 ? (
+                  <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
+                    {activeOrders.map((ord: any) => (
+                      <div key={ord.id} className="bg-[#FAF9F6] rounded-2xl p-2.5 border border-[#E5E2D9] space-y-1 text-xs">
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="font-bold text-[#171717] truncate min-w-0">#{ord.orderNumber}</span>
+                          <span className="text-[10px] font-bold text-amber-900 bg-amber-100 px-1.5 py-0.5 rounded inline-flex items-center gap-1 shrink-0 whitespace-nowrap">
+                            <Users className="w-2.5 h-2.5 text-amber-700 shrink-0" />
+                            <span>{ord.guestCount || 1} {ord.guestCount === 1 ? "Guest" : "Guests"}</span>
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 text-[#171717]">
+                          <span className="truncate min-w-0 flex-1 text-[11px] font-medium text-[#6B7280]">{ord.customerName}</span>
+                          <span className="font-extrabold text-[#12372A] shrink-0 whitespace-nowrap">
+                            {currency}{ord.totalAmount?.toFixed(0)}
+                          </span>
+                        </div>
                       </div>
-                      <div className="flex items-center justify-between text-[#171717]">
-                        <span className="truncate text-[11px] font-medium text-[#6B7280]">{ord.customerName}</span>
-                        <span className="font-extrabold text-[#12372A]">
-                          {currency}{ord.totalAmount?.toFixed(0)}
-                        </span>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div className="bg-[#FAF9F6] rounded-2xl p-3 border border-[#E5E2D9] text-center text-xs text-[#6B7280] font-medium">
-                  Ready for new guests ({cap} seats free)
-                </div>
-              )}
+                    ))}
+                  </div>
+                ) : (
+                  <div className="bg-[#FAF9F6] rounded-2xl p-3 border border-[#E5E2D9] text-center text-xs text-[#6B7280] font-medium">
+                    {isReserved ? "Table reserved — reset to seat guests" : `Ready for new guests (${cap} seats free)`}
+                  </div>
+                )}
+              </div>
 
               {/* Actions row: View QR, Edit Capacity, Reset/Print */}
-              <div className="pt-2 border-t border-black/5 flex items-center gap-1.5">
+              <div className="mt-auto pt-2.5 border-t border-black/5 grid grid-cols-2 gap-1.5 shrink-0">
                 <button
                   onClick={() => {
                     setManualOrderTableId(tbl.id);
                     setShowManualOrderModal(true);
                   }}
-                  className="flex-1 py-2 px-2 rounded-xl bg-[#12372A] hover:bg-[#0e2b21] active:scale-95 text-white text-xs font-bold flex items-center justify-center gap-1 transition shadow-2xs cursor-pointer"
-                  title="Punch manual order for this table"
+                  disabled={isReserved || (isFull && activeOrders.length === 0)}
+                  className="py-2 px-2.5 rounded-xl bg-[#12372A] hover:bg-[#0e2b21] active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-bold flex items-center justify-center gap-1.5 transition shadow-2xs cursor-pointer whitespace-nowrap"
+                  title={isReserved ? "Reset reserved table first" : "Punch manual order for this table"}
                 >
-                  <UtensilsCrossed className="w-3.5 h-3.5 text-[#C9A227]" />
+                  <UtensilsCrossed className="w-3.5 h-3.5 text-[#C9A227] shrink-0" />
                   <span>Order</span>
                 </button>
 
                 <button
                   onClick={() => setSelectedTableForQr(tbl)}
-                  className="py-2 px-2 rounded-xl border border-[#E5E2D9] hover:bg-stone-50 text-[#171717] text-xs font-bold flex items-center justify-center gap-1 transition"
+                  className="py-2 px-2.5 rounded-xl border border-[#E5E2D9] hover:bg-stone-50 text-[#171717] text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer whitespace-nowrap"
                   title="View / Print QR"
                 >
-                  <QrCode className="w-3.5 h-3.5 text-[#12372A]" />
-                  <span className="hidden sm:inline">QR</span>
+                  <QrCode className="w-3.5 h-3.5 text-[#12372A] shrink-0" />
+                  <span>QR</span>
                 </button>
 
                 <button
                   onClick={() => openEditModal(tbl)}
-                  className="flex-1 py-2 px-2 rounded-xl border border-[#E5E2D9] hover:bg-stone-50 text-[#171717] text-xs font-bold flex items-center justify-center gap-1 transition"
+                  className="py-2 px-2.5 rounded-xl border border-[#E5E2D9] hover:bg-stone-50 text-[#171717] text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer whitespace-nowrap"
                   title="Edit Seat Capacity & Details"
                 >
-                  <Pencil className="w-3.5 h-3.5 text-amber-700" />
+                  <Pencil className="w-3.5 h-3.5 text-amber-700 shrink-0" />
                   <span>Seats</span>
                 </button>
 
-                {(isFull || occupied > 0) ? (
+                {needsReset ? (
                   <button
-                    onClick={() => handleResetTable(tbl.id)}
-                    className="py-2 px-2.5 rounded-xl bg-stone-100 hover:bg-stone-200 text-red-600 text-xs font-bold flex items-center justify-center gap-1 transition"
-                    title="Reset to Available"
+                    onClick={() => handleResetTable(tbl)}
+                    disabled={isResetting}
+                    className="py-2 px-2.5 rounded-xl bg-stone-100 hover:bg-stone-200 disabled:opacity-50 text-red-600 text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                    title="Clear active orders and reset table to Free"
                   >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">Reset</span>
+                    <RotateCcw className={`w-3.5 h-3.5 shrink-0 ${isResetting ? "animate-spin" : ""}`} />
+                    <span>{isResetting ? "Resetting" : "Reset"}</span>
                   </button>
                 ) : (
                   <button
                     onClick={() => setSelectedTableForQr(tbl)}
-                    className="py-2 px-2.5 rounded-xl bg-[#12372A] hover:bg-[#0e2b21] text-white text-xs font-bold flex items-center justify-center gap-1 transition"
+                    className="py-2 px-2.5 rounded-xl bg-[#12372A] hover:bg-[#0e2b21] text-white text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer whitespace-nowrap"
                     title="Print QR"
                   >
-                    <Printer className="w-3.5 h-3.5 text-[#C9A227]" />
-                    <span className="hidden sm:inline">Print</span>
+                    <Printer className="w-3.5 h-3.5 text-[#C9A227] shrink-0" />
+                    <span>Print</span>
                   </button>
                 )}
               </div>
@@ -693,9 +771,15 @@ export default function TablesManagementPage() {
                   <strong>Notice:</strong> Currently <strong>{editingTable.occupiedSeats} seats</strong> are in use by active diners.
                   {editCapacity < editingTable.occupiedSeats && (
                     <span className="block text-red-600 font-bold mt-1">
-                      ⚠️ Warning: New capacity ({editCapacity}) is less than current diners ({editingTable.occupiedSeats})!
+                      ⚠️ Cannot set capacity ({editCapacity}) below currently occupied seats ({editingTable.occupiedSeats}). Reset the table first.
                     </span>
                   )}
+                </div>
+              )}
+
+              {editError && (
+                <div className="bg-red-50 border border-red-200 p-2.5 rounded-xl text-[11px] font-bold text-red-700">
+                  {editError}
                 </div>
               )}
 
@@ -721,8 +805,8 @@ export default function TablesManagementPage() {
                   </button>
                   <button
                     type="submit"
-                    disabled={updatingTable}
-                    className="px-5 py-2 rounded-xl bg-[#12372A] text-white text-xs font-bold shadow-xs hover:bg-[#0e2b21] flex items-center gap-1.5"
+                    disabled={updatingTable || editCapacity < (editingTable.occupiedSeats || 0)}
+                    className="px-5 py-2 rounded-xl bg-[#12372A] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold shadow-xs hover:bg-[#0e2b21] flex items-center gap-1.5"
                   >
                     {updatingTable ? "Saving..." : "Save Changes"}
                   </button>

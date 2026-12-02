@@ -100,8 +100,8 @@ export default function OrderStatusTracker({
   return (
     <div className="bg-white rounded-3xl p-5 sm:p-6 border border-black/8 shadow-sm space-y-6">
       {/* Top Header */}
-      <div className="flex items-center justify-between border-b border-black/5 pb-4">
-        <div className="flex items-center gap-3">
+      <div className="flex items-center justify-between gap-2.5 border-b border-black/5 pb-4">
+        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
           {order.hotel?.logoUrl ? (
             <div className="w-10 h-10 rounded-2xl bg-white border border-black/10 shadow-2xs flex items-center justify-center p-1 overflow-hidden shrink-0">
               <img
@@ -115,21 +115,19 @@ export default function OrderStatusTracker({
               {order.hotel.name.charAt(0)}
             </div>
           ) : null}
-          <div>
-            <span className="text-xs font-bold text-[#6B7280] uppercase tracking-wider">
+          <div className="min-w-0">
+            <span className="text-[11px] sm:text-xs font-bold text-[#6B7280] uppercase tracking-wider block">
               Live Order Status
             </span>
-            <h3 className="text-lg font-black text-[#171717] mt-0.5">
+            <h3 className="text-base sm:text-lg font-black text-[#171717] mt-0.5 truncate">
               Order #{order.orderNumber}
             </h3>
           </div>
         </div>
 
-        <div className="flex flex-col items-end">
-          <span className="text-xs font-extrabold text-[#12372A] bg-stone-100 border border-black/10 px-3 py-1 rounded-full">
-            {order.table?.tableNumber || "Table 08"}
-          </span>
-        </div>
+        <span className="shrink-0 whitespace-nowrap text-[11px] sm:text-xs font-extrabold text-[#12372A] bg-stone-100 border border-black/10 px-2.5 sm:px-3 py-1 rounded-full">
+          {order.table?.tableNumber || "Table 08"}
+        </span>
       </div>
 
       {isCancelled ? (
@@ -147,13 +145,13 @@ export default function OrderStatusTracker({
             </div>
           </div>
 
-          <div className="pt-2 border-t border-red-200/60 flex items-center justify-between">
+          <div className="pt-2 border-t border-red-200/60 flex items-center justify-between gap-2">
             <span className="text-[11px] text-red-700 font-semibold">
               Floor staff notified for your table
             </span>
             <Link
-              href="/menu"
-              className="px-4 py-2 bg-red-700 hover:bg-red-800 text-white rounded-xl text-xs font-bold transition shadow-xs"
+              href={menuHref}
+              className="shrink-0 px-4 py-2 bg-red-700 hover:bg-red-800 text-white rounded-xl text-xs font-bold transition shadow-xs whitespace-nowrap"
             >
               Order Other Items
             </Link>
@@ -265,12 +263,12 @@ export default function OrderStatusTracker({
       )}
 
       {/* Action shortcuts */}
-      <div className="pt-3 border-t border-black/5 flex items-center justify-between gap-3">
+      <div className="pt-3 border-t border-black/5 flex items-center justify-between gap-2 sm:gap-3">
         {!isSessionActive ? (
           /* Session is closed / settled -> Only show View Paid Bill / Receipt, hide One More Order */
           <Link
             href={`/bill/${order.id}`}
-            className="w-full py-3.5 px-4 rounded-2xl bg-[#12372A] hover:bg-[#0e2b21] active:scale-98 text-white text-xs font-black text-center transition shadow-sm flex items-center justify-center gap-2"
+            className="w-full py-3.5 px-4 rounded-2xl bg-[#12372A] hover:bg-[#0e2b21] active:scale-98 text-white text-xs font-black text-center transition shadow-sm flex items-center justify-center gap-2 whitespace-nowrap"
           >
             <Receipt className="w-4 h-4 text-[#C9A227]" />
             <span>Bill Settled · View Paid Receipt</span>
@@ -280,13 +278,13 @@ export default function OrderStatusTracker({
           <>
             <Link
               href={`/bill/${order.id}`}
-              className="flex-1 py-3 px-4 rounded-2xl bg-stone-100 hover:bg-stone-200 text-[#171717] text-xs font-bold text-center transition flex items-center justify-center gap-1.5"
+              className="flex-1 py-3 px-2.5 sm:px-4 rounded-2xl bg-stone-100 hover:bg-stone-200 text-[#171717] text-xs font-bold text-center transition flex items-center justify-center gap-1.5 whitespace-nowrap"
             >
               <Receipt className="w-3.5 h-3.5 text-[#12372A]" />
               <span>View Bill</span>
             </Link>
-            <div className="flex-1 py-3 px-4 rounded-2xl bg-[#12372A] text-white text-xs font-extrabold text-center border border-emerald-600/40 shadow-xs flex items-center justify-center gap-2">
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+            <div className="flex-1 py-3 px-2.5 sm:px-4 rounded-2xl bg-[#12372A] text-white text-xs font-extrabold text-center border border-emerald-600/40 shadow-xs flex items-center justify-center gap-1.5 sm:gap-2 whitespace-nowrap">
+              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
               <span>Proceed to Counter</span>
             </div>
           </>
@@ -295,20 +293,22 @@ export default function OrderStatusTracker({
           <>
             <Link
               href={menuHref}
-              className="flex-1 py-3 px-4 rounded-2xl bg-stone-100 hover:bg-stone-200 text-[#171717] text-xs font-bold text-center transition border border-stone-200 flex items-center justify-center gap-1.5"
+              className="flex-1 py-3 px-2.5 sm:px-4 rounded-2xl bg-stone-100 hover:bg-stone-200 text-[#171717] text-xs font-bold text-center transition border border-stone-200 flex items-center justify-center gap-1.5 whitespace-nowrap"
             >
-              <Plus className="w-3.5 h-3.5 text-[#C9A227]" />
+              <Plus className="w-3.5 h-3.5 text-[#C9A227] shrink-0" />
               <span>One More Order</span>
             </Link>
 
-            <button
-              type="button"
-              onClick={onRequestCompleteBill}
-              className="flex-1 py-3 px-4 rounded-2xl bg-[#12372A] hover:bg-[#0e2b21] active:scale-98 text-white text-xs font-black text-center transition shadow-md flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
-            >
-              <Receipt className="w-3.5 h-3.5 text-[#C9A227]" />
-              <span>Complete Bill</span>
-            </button>
+            {onRequestCompleteBill && (
+              <button
+                type="button"
+                onClick={onRequestCompleteBill}
+                className="flex-1 py-3 px-2.5 sm:px-4 rounded-2xl bg-[#12372A] hover:bg-[#0e2b21] active:scale-98 text-white text-xs font-black text-center transition shadow-md flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                <Receipt className="w-3.5 h-3.5 text-[#C9A227] shrink-0" />
+                <span>Complete Bill</span>
+              </button>
+            )}
           </>
         )}
       </div>

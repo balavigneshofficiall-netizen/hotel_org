@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { computeTableOccupancy, LIVE_TABLE_ORDER_STATUSES, OccupancyOrderInput } from "@/lib/tableOccupancy";
 
 export async function GET(request: NextRequest) {
   try {
@@ -89,25 +90,29 @@ export async function GET(request: NextRequest) {
     const activeOrders = await prisma.order.findMany({
       where: {
         hotelId: hotel.id,
-        status: { in: ["PENDING", "ACCEPTED", "PREPARING", "READY", "SERVED"] },
+        tableId: { not: null },
+        status: { in: LIVE_TABLE_ORDER_STATUSES },
       },
       select: {
+        id: true,
         tableId: true,
+        sessionId: true,
         guestCount: true,
+        session: { select: { guestCount: true } },
       },
     });
 
-    const tableSeatMap = new Map<number, { occupied: number; ordersCount: number }>();
+    const tableOrdersMap = new Map<number, OccupancyOrderInput[]>();
     for (const ord of activeOrders) {
-      const cur = tableSeatMap.get(ord.tableId) || { occupied: 0, ordersCount: 0 };
-      cur.occupied += ord.guestCount || 1;
-      cur.ordersCount += 1;
-      tableSeatMap.set(ord.tableId, cur);
+      if (!ord.tableId) continue;
+      const list = tableOrdersMap.get(ord.tableId) || [];
+      list.push(ord);
+      tableOrdersMap.set(ord.tableId, list);
     }
 
-    const currentTableStats = table
-      ? (tableSeatMap.get(table.id) || { occupied: 0, ordersCount: 0 })
-      : { occupied: 0, ordersCount: 0 };
+    const currentTableMetrics = table
+      ? computeTableOccupancy(table.capacity, table.status, tableOrdersMap.get(table.id) || [])
+      : null;
 
     return NextResponse.json({
       hotel: {
@@ -125,33 +130,32 @@ export async function GET(request: NextRequest) {
         primaryColor: hotel.primaryColor,
         accentColor: hotel.accentColor,
       },
-      table: table
+      table: table && currentTableMetrics
         ? {
             id: table.id,
             hotelId: table.hotelId,
             tableNumber: table.tableNumber,
             qrCodeToken: table.qrCodeToken,
-            capacity: table.capacity,
+            capacity: currentTableMetrics.capacity,
             floor: table.floor,
-            status: (table.capacity - currentTableStats.occupied <= 0) ? "OCCUPIED" : table.status,
-            occupiedSeats: currentTableStats.occupied,
-            availableSeats: Math.max(0, table.capacity - currentTableStats.occupied),
-            activeOrdersCount: currentTableStats.ordersCount,
+            status: currentTableMetrics.effectiveStatus,
+            occupiedSeats: currentTableMetrics.occupiedSeats,
+            availableSeats: currentTableMetrics.availableSeats,
+            activeOrdersCount: (tableOrdersMap.get(table.id) || []).length,
           }
         : null,
       availableTables: hotel.tables.map((t) => {
-        const stats = tableSeatMap.get(t.id) || { occupied: 0, ordersCount: 0 };
-        const cap = t.capacity || 4;
-        const avail = Math.max(0, cap - stats.occupied);
+        const ordersForTable = tableOrdersMap.get(t.id) || [];
+        const metrics = computeTableOccupancy(t.capacity, t.status, ordersForTable);
         return {
           id: t.id,
           tableNumber: t.tableNumber,
           qrCodeToken: t.qrCodeToken,
-          capacity: cap,
-          occupiedSeats: stats.occupied,
-          availableSeats: avail,
-          activeOrdersCount: stats.ordersCount,
-          status: avail === 0 ? "OCCUPIED" : t.status,
+          capacity: metrics.capacity,
+          occupiedSeats: metrics.occupiedSeats,
+          availableSeats: metrics.availableSeats,
+          activeOrdersCount: ordersForTable.length,
+          status: metrics.effectiveStatus,
         };
       }),
       categories,

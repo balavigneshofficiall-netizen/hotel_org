@@ -100,8 +100,8 @@ export default function FoodCard({
       </div>
 
       {/* Bottom Pricing & Add / Counter Button */}
-      <div className="flex items-center justify-between mt-2.5 pt-2 border-t border-[#E5E2D9]/70">
-        <div className="flex items-baseline gap-1">
+      <div className="flex items-center justify-between gap-1.5 mt-2.5 pt-2 border-t border-[#E5E2D9]/70">
+        <div className="flex items-baseline gap-1 min-w-0 flex-wrap">
           <span className="text-sm sm:text-base font-black text-[#12372A]">
             {currency}
             {product.price}
@@ -118,7 +118,7 @@ export default function FoodCard({
         {quantity === 0 ? (
           <button
             onClick={handleAdd}
-            className="flex items-center gap-1 px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#12372A] to-[#1E4D3C] hover:from-[#0e2b21] hover:to-[#173e30] active:scale-95 text-white text-xs font-black shadow-xs border border-[#C9A227]/30 transition-all cursor-pointer"
+            className="shrink-0 whitespace-nowrap flex items-center gap-1 px-2.5 sm:px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#12372A] to-[#1E4D3C] hover:from-[#0e2b21] hover:to-[#173e30] active:scale-95 text-white text-xs font-black shadow-xs border border-[#C9A227]/30 transition-all cursor-pointer"
             aria-label={`Add ${product.name} to order`}
           >
             <Plus className="w-3.5 h-3.5 text-[#E2B755]" />
@@ -127,7 +127,7 @@ export default function FoodCard({
         ) : (
           <div
             onClick={(e) => e.stopPropagation()}
-            className="flex items-center gap-1.5 bg-gradient-to-r from-[#12372A] to-[#1A4535] text-white rounded-xl px-2 py-1 shadow-xs border border-[#C9A227]/30"
+            className="shrink-0 flex items-center gap-1.5 bg-gradient-to-r from-[#12372A] to-[#1A4535] text-white rounded-xl px-2 py-1 shadow-xs border border-[#C9A227]/30"
           >
             <button
               onClick={handleDecrement}

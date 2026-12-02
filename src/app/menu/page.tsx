@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useMemo, Suspense } from "react";
+import React, { useState, useEffect, useMemo, useCallback, Suspense } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import RestaurantHeader from "@/components/RestaurantHeader";
 import AnnouncementSlideshow from "@/components/AnnouncementSlideshow";
@@ -11,6 +11,7 @@ import FoodDetailSheet from "@/components/FoodDetailSheet";
 import CartBar from "@/components/CartBar";
 import CartDrawer from "@/components/CartDrawer";
 import TableSwitchModal from "@/components/TableSwitchModal";
+import TableSelectorModal from "@/components/TableSelectorModal";
 import WelcomeCheckinModal from "@/components/WelcomeCheckinModal";
 import { MenuSkeleton } from "@/components/LoadingSkeleton";
 import { ErrorState, EmptyState } from "@/components/EmptyState";
@@ -77,6 +78,58 @@ function getCategoryIcon(slug: string, iconName?: string | null) {
   }
 }
 
+interface MenuSectionHeaderProps {
+  icon: React.ReactNode;
+  title: string;
+  subtitle?: string | null;
+  badgeText: string;
+  badgeVariant: "gold" | "emerald";
+}
+
+/** Section header that keeps title, badge pill, and subtitle cleanly aligned without wrapping collisions on mobile. */
+function MenuSectionHeader({
+  icon,
+  title,
+  subtitle,
+  badgeText,
+  badgeVariant,
+}: MenuSectionHeaderProps) {
+  const badgeClasses =
+    badgeVariant === "gold"
+      ? "text-stone-900 bg-amber-100 border-amber-300"
+      : "text-[#12372A] bg-emerald-50 border-emerald-200/80";
+
+  return (
+    <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2.5 sm:gap-x-3 gap-y-1.5 sm:gap-y-0.5 border-b border-[#E5E2D9] pb-3">
+      <div
+        className={`w-8 h-8 rounded-xl bg-gradient-to-br from-[#12372A] to-[#1E4D3C] text-[#E2B755] flex items-center justify-center shadow-xs border border-[#C9A227]/30 shrink-0 ${
+          subtitle ? "sm:row-span-2 sm:self-center" : ""
+        }`}
+      >
+        {icon}
+      </div>
+
+      <h3 className="min-w-0 font-black text-[15px] sm:text-lg text-stone-900 tracking-tight leading-snug break-words">
+        {title}
+      </h3>
+
+      <span
+        className={`shrink-0 whitespace-nowrap text-[11px] sm:text-xs font-black border px-2.5 sm:px-3 py-1 rounded-full shadow-2xs ${badgeClasses} ${
+          subtitle ? "sm:row-span-2 sm:self-center" : ""
+        }`}
+      >
+        {badgeText}
+      </span>
+
+      {subtitle && (
+        <p className="col-span-3 sm:col-span-1 sm:col-start-2 text-[11px] sm:text-xs text-stone-500 leading-relaxed">
+          {subtitle}
+        </p>
+      )}
+    </div>
+  );
+}
+
 function MenuContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -91,7 +144,9 @@ function MenuContent() {
     activeOrderNumber,
     customerName,
     customerPhone,
-    guestCount,
+    hasHydrated,
+    checkedInTable,
+    checkedInTokens,
   } = useCart();
 
   const queryHotel = searchParams.get("hotel");
@@ -103,25 +158,28 @@ function MenuContent() {
   const [switchTargetLabel, setSwitchTargetLabel] = useState<string>("New Table");
   const [isOrderConflict, setIsOrderConflict] = useState(false);
 
-  // State for Welcome Check-in Modal (Asking name, phone, seat capacity)
-  const [showCheckinModal, setShowCheckinModal] = useState(false);
-  const [checkinDismissible, setCheckinDismissible] = useState(false);
+  // State for Welcome Check-in Modal & Table Chooser Modal
+  const [manualCheckinOpen, setManualCheckinOpen] = useState(false);
+  const [showTableSelector, setShowTableSelector] = useState(false);
 
   // Determine actual table token:
   // If customer has an active unbilled order on their table, STRICTLY LOCK to contextTableToken!
+  // If TableSwitchModal is asking to confirm switching, keep showing contextTableToken until confirmed.
   const tableToken =
     activeOrderNumber && contextTableToken
       ? contextTableToken
-      : queryTable || contextTableToken || "tbl_annapoorna_08";
+      : showSwitchModal && contextTableToken
+        ? contextTableToken
+        : queryTable || contextTableToken || "tbl_annapoorna_08";
 
   const hotelSlug =
     queryHotel ||
     contextHotelSlug ||
     "hotel-annapoorna";
 
-  // Detect table changes and handle smart confirmation
+  // Detect table changes and handle smart confirmation (only after CartContext hydrates)
   useEffect(() => {
-    if (!queryTable) return;
+    if (!hasHydrated || !queryTable) return;
 
     // Check if customer scanned a different table than their current active table
     if (contextTableToken && queryTable !== contextTableToken) {
@@ -149,11 +207,13 @@ function MenuContent() {
     }
 
     // CASE 3: Cart is empty and no active order -> Smooth instant switch
-    setTableToken(queryTable);
-    if (queryHotel) {
+    if (queryTable !== contextTableToken) {
+      setTableToken(queryTable);
+    }
+    if (queryHotel && queryHotel !== contextHotelSlug) {
       setHotelSlug(queryHotel);
     }
-  }, [queryTable, queryHotel, contextTableToken, totalItems, activeOrderNumber, setTableToken, setHotelSlug, hotelSlug, router]);
+  }, [hasHydrated, queryTable, queryHotel, contextTableToken, contextHotelSlug, totalItems, activeOrderNumber, setTableToken, setHotelSlug, hotelSlug, router]);
 
   const handleConfirmSwitch = () => {
     // STRICT RULE: If active order is in tracking, DO NOT ALLOW SWITCHING!
@@ -195,57 +255,68 @@ function MenuContent() {
   // Bottom Sheet State
   const [selectedProduct, setSelectedProduct] = useState<ProductData | null>(null);
 
-  // Fetch Menu Data
-  const fetchMenu = async () => {
-    try {
-      setLoading(true);
-      setError(null);
+  // Fetch Menu Data with cancellation support so stale responses never overwrite current table
+  const fetchMenu = useCallback(
+    async (signal?: AbortSignal) => {
+      try {
+        const res = await fetch(
+          `/api/menu?hotel=${encodeURIComponent(hotelSlug)}&table=${encodeURIComponent(
+            tableToken
+          )}`,
+          { signal }
+        );
+        const data = await res.json();
 
-      const res = await fetch(
-        `/api/menu?hotel=${encodeURIComponent(hotelSlug)}&table=${encodeURIComponent(
-          tableToken
-        )}`
-      );
-      const data = await res.json();
+        if (signal?.aborted) return;
 
-      if (!res.ok) {
-        throw new Error(data.error || "Failed to load menu");
-      }
+        setError(null);
+        if (!res.ok) {
+          throw new Error(data.error || "Failed to load menu");
+        }
 
-      setHotel(data.hotel);
-      setTable(data.table);
-      if (data.table) {
-        setTableNumber(data.table.tableNumber);
-        if (data.table.qrCodeToken) {
-          setTableToken(data.table.qrCodeToken);
+        setHotel(data.hotel);
+        setTable(data.table);
+        if (data.table) {
+          setTableNumber(data.table.tableNumber);
+        }
+        setCategories(data.categories || []);
+        setPopularProducts(data.popularProducts || []);
+        setAnnouncements(data.announcements || []);
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        const msg = err instanceof Error ? err.message : "Error fetching menu";
+        setError(msg);
+      } finally {
+        if (!signal?.aborted) {
+          setLoading(false);
         }
       }
-      setCategories(data.categories || []);
-      setPopularProducts(data.popularProducts || []);
-      setAnnouncements(data.announcements || []);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "Error fetching menu";
-      setError(msg);
-    } finally {
-      setLoading(false);
-    }
-  };
+    },
+    [hotelSlug, tableToken, setTableNumber]
+  );
 
   useEffect(() => {
-    fetchMenu();
-  }, [hotelSlug, tableToken]);
+    if (!hasHydrated) return;
+    const controller = new AbortController();
+    fetchMenu(controller.signal);
+    return () => controller.abort();
+  }, [hasHydrated, fetchMenu]);
 
   // Listen to mobile pull-to-refresh
   useEffect(() => {
+    if (!hasHydrated) return;
     const handleRefresh = () => {
       fetchMenu();
     };
     window.addEventListener("app:refresh", handleRefresh);
     return () => window.removeEventListener("app:refresh", handleRefresh);
-  }, [hotelSlug, tableToken]);
+  }, [hasHydrated, fetchMenu]);
+
+  const isTableSynced = Boolean(table && table.qrCodeToken === tableToken);
 
   // Check if current table is locked (Full or Occupied with 0 seats free)
   const isTableLocked = Boolean(
+    isTableSynced &&
     table &&
     (table.status === "OCCUPIED" ||
      table.status === "RESERVED" ||
@@ -253,37 +324,22 @@ function MenuContent() {
     !activeOrderNumber
   );
 
-  // Check if diner needs to complete initial check-in (Name, Phone, Seat Capacity)
-  useEffect(() => {
-    if (loading || !table) return;
-
-    if (isTableLocked) {
-      setCheckinDismissible(false);
-      setShowCheckinModal(true);
-      return;
-    }
-
-    const sessionDone =
-      typeof window !== "undefined"
-        ? sessionStorage.getItem(`annapoorna_checkedin_${table.qrCodeToken}`)
-        : null;
-
-    const checkedInTable =
-      typeof window !== "undefined"
-        ? localStorage.getItem("annapoorna_checked_in_table")
-        : null;
-
-    const isFullyCheckedIn = Boolean(
+  const isCurrentTableCheckedIn = Boolean(
+    table?.qrCodeToken &&
       customerName &&
       customerPhone &&
-      (sessionDone === "true" || checkedInTable === table.qrCodeToken)
-    );
+      (checkedInTable === table.qrCodeToken ||
+        checkedInTokens.includes(table.qrCodeToken))
+  );
 
-    if (!isFullyCheckedIn) {
-      setCheckinDismissible(false);
-      setShowCheckinModal(true);
-    }
-  }, [loading, table, customerName, customerPhone, isTableLocked]);
+  const shouldShowCheckin = Boolean(
+    hasHydrated &&
+      !loading &&
+      isTableSynced &&
+      !showTableSelector &&
+      !showSwitchModal &&
+      (isTableLocked || manualCheckinOpen || !isCurrentTableCheckedIn)
+  );
 
   // Filtered Products Calculation
   const filteredCategories = useMemo(() => {
@@ -323,7 +379,7 @@ function MenuContent() {
     });
   }, [popularProducts, searchQuery, dietFilter]);
 
-  if (loading) {
+  if (!hasHydrated || (loading && !hotel)) {
     return <MenuSkeleton />;
   }
 
@@ -332,7 +388,7 @@ function MenuContent() {
       <ErrorState
         title="Restaurant Unavailable"
         message={error || "Could not retrieve the digital menu."}
-        onRetry={fetchMenu}
+        onRetry={() => fetchMenu()}
       />
     );
   }
@@ -347,10 +403,7 @@ function MenuContent() {
       <RestaurantHeader
         hotel={hotel}
         table={table}
-        onOpenCheckin={() => {
-          setCheckinDismissible(true);
-          setShowCheckinModal(true);
-        }}
+        onOpenCheckin={() => setShowTableSelector(true)}
       />
 
       {/* Announcement & Offer Slideshow */}
@@ -377,28 +430,17 @@ function MenuContent() {
       </div>
 
       {/* Main Content Area: Full width responsive layout */}
-      <main className="w-full px-4 sm:px-6 lg:px-8 pt-6 space-y-10">
+      <main className="w-full px-4 sm:px-6 lg:px-8 pt-5 sm:pt-6 space-y-8 sm:space-y-10">
         {/* Popular / Chef's Recommendation Section */}
         {!searchQuery && selectedCategory === "all" && filteredPopular.length > 0 && (
           <section className="space-y-4">
-            <div className="flex items-center justify-between border-b border-[#E5E2D9] pb-3">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-[#12372A] to-[#1E4D3C] text-[#E2B755] flex items-center justify-center shadow-xs border border-[#C9A227]/30 shrink-0">
-                  <Sparkles className="w-4 h-4" />
-                </div>
-                <div>
-                  <h3 className="font-black text-base sm:text-lg text-stone-900 tracking-tight leading-tight">
-                    Popular Dishes & Chef&apos;s Picks
-                  </h3>
-                  <p className="text-[11px] sm:text-xs text-stone-500 mt-0.5">
-                    Our most-loved signature specialties, prepared fresh for your table
-                  </p>
-                </div>
-              </div>
-              <span className="text-xs font-black text-stone-900 bg-amber-100 border border-amber-300 px-3 py-1 rounded-full shadow-2xs">
-                ⭐ Must Try
-              </span>
-            </div>
+            <MenuSectionHeader
+              icon={<Sparkles className="w-4 h-4" />}
+              title="Popular Dishes & Chef's Picks"
+              subtitle="Our most-loved signature specialties, prepared fresh for your table"
+              badgeText="⭐ Must Try"
+              badgeVariant="gold"
+            />
 
             {/* Responsive Grid: 2 on mobile, 3 on tablet, 5 ON LAPTOP/DESKTOP */}
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3 sm:gap-4 lg:gap-4">
@@ -417,26 +459,13 @@ function MenuContent() {
         {/* Categorized Food Sections */}
         {filteredCategories.map((category) => (
           <section key={category.id} className="space-y-4">
-            <div className="flex items-center justify-between border-b border-[#E5E2D9] pb-3">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-[#12372A] to-[#1E4D3C] text-[#E2B755] flex items-center justify-center shadow-xs border border-[#C9A227]/30 shrink-0">
-                  {getCategoryIcon(category.slug, category.icon)}
-                </div>
-                <div>
-                  <h3 className="font-black text-base sm:text-lg text-stone-900 tracking-tight leading-tight">
-                    {category.name}
-                  </h3>
-                  {category.description && (
-                    <p className="text-[11px] sm:text-xs text-stone-500 mt-0.5">
-                      {category.description}
-                    </p>
-                  )}
-                </div>
-              </div>
-              <span className="text-xs font-black text-[#12372A] bg-emerald-50 border border-emerald-200/80 px-2.5 py-0.5 rounded-full shadow-2xs">
-                {category.products.length} {category.products.length === 1 ? "dish" : "dishes"}
-              </span>
-            </div>
+            <MenuSectionHeader
+              icon={getCategoryIcon(category.slug, category.icon)}
+              title={category.name}
+              subtitle={category.description}
+              badgeText={`${category.products.length} ${category.products.length === 1 ? "dish" : "dishes"}`}
+              badgeVariant="emerald"
+            />
 
             {/* Responsive Grid: 2 on mobile, 3 on tablet, 5 ON LAPTOP/DESKTOP */}
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3 sm:gap-4 lg:gap-4">
@@ -499,15 +528,38 @@ function MenuContent() {
 
       {/* Welcome Check-in Modal: Prompts Diner Name, Phone & Seat Count */}
       <WelcomeCheckinModal
-        isOpen={showCheckinModal || isTableLocked}
+        isOpen={shouldShowCheckin}
         onClose={() => {
-          if (!isTableLocked) setShowCheckinModal(false);
+          if (!isTableLocked) setManualCheckinOpen(false);
         }}
         table={table}
         hotel={hotel}
-        canDismiss={!isTableLocked && checkinDismissible}
+        canDismiss={!isTableLocked && manualCheckinOpen && isCurrentTableCheckedIn}
+        onSwitchTable={
+          !activeOrderNumber
+            ? () => {
+                setManualCheckinOpen(false);
+                setShowTableSelector(true);
+              }
+            : undefined
+        }
         onSuccess={() => {
-          if (!isTableLocked) setShowCheckinModal(false);
+          if (!isTableLocked) setManualCheckinOpen(false);
+        }}
+      />
+
+      {/* Table Selector / Switcher Modal */}
+      <TableSelectorModal
+        isOpen={showTableSelector}
+        onClose={() => setShowTableSelector(false)}
+        currentTableNumber={table?.tableNumber || tableNumber || "Table"}
+        currentTableToken={table?.qrCodeToken || tableToken}
+        hotelSlug={hotelSlug}
+        hasActiveOrder={Boolean(activeOrderNumber)}
+        activeOrderNumber={activeOrderNumber}
+        onSelectTable={(newToken, newTableNum) => {
+          setTableToken(newToken);
+          setTableNumber(newTableNum);
         }}
       />
     </div>

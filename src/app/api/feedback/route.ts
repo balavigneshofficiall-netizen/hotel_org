@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 
 export async function POST(request: NextRequest) {
@@ -35,6 +36,38 @@ export async function POST(request: NextRequest) {
       }
     }
 
+    const sanitizedRating = Math.max(1, Math.min(5, Number(rating) || 5));
+    const sanitizedTags = tags ? String(tags) : null;
+    const sanitizedComment = comment ? String(comment).trim() || null : null;
+
+    // Prevent duplicate feedback entries for the same order
+    const existingFeedback =
+      resolvedOrderId || orderNumber
+        ? await prisma.feedback.findFirst({
+            where: {
+              hotelId: Number(hotelId),
+              OR: [
+                ...(resolvedOrderId ? [{ orderId: resolvedOrderId }] : []),
+                ...(orderNumber ? [{ orderNumber: String(orderNumber) }] : []),
+              ],
+            },
+          })
+        : null;
+
+    if (existingFeedback) {
+      const updated = await prisma.feedback.update({
+        where: { id: existingFeedback.id },
+        data: {
+          rating: sanitizedRating,
+          tags: sanitizedTags,
+          comment: sanitizedComment,
+          customerName: resolvedCustomerName || existingFeedback.customerName,
+          customerPhone: resolvedCustomerPhone || existingFeedback.customerPhone,
+        },
+      });
+      return NextResponse.json({ success: true, feedback: updated, alreadySubmitted: true });
+    }
+
     const feedback = await prisma.feedback.create({
       data: {
         hotelId: Number(hotelId),
@@ -43,9 +76,9 @@ export async function POST(request: NextRequest) {
         tableNumber: tableNumber ? String(tableNumber) : null,
         customerName: resolvedCustomerName,
         customerPhone: resolvedCustomerPhone,
-        rating: Math.max(1, Math.min(5, Number(rating) || 5)),
-        tags: tags ? String(tags) : null,
-        comment: comment ? String(comment) : null,
+        rating: sanitizedRating,
+        tags: sanitizedTags,
+        comment: sanitizedComment,
       },
     });
 
@@ -62,12 +95,18 @@ export async function GET(request: NextRequest) {
     const hotelId = searchParams.get("hotelId");
     const ratingFilter = searchParams.get("rating");
 
-    const where: any = {};
+    const where: Prisma.FeedbackWhereInput = {};
     if (hotelId) {
       where.hotelId = Number(hotelId);
     }
     if (ratingFilter && ratingFilter !== "all") {
-      where.rating = Number(ratingFilter);
+      if (ratingFilter === "low") {
+        where.rating = { lte: 2 };
+      } else if (ratingFilter === "positive") {
+        where.rating = { gte: 4 };
+      } else {
+        where.rating = Number(ratingFilter);
+      }
     }
 
     const [rawFeedbacks, allForStats] = await Promise.all([
@@ -96,7 +135,7 @@ export async function GET(request: NextRequest) {
       customerPhone: f.customerPhone || f.order?.customerPhone || "—",
     }));
 
-    // Calculate analytics
+    // Calculate analytics from real database rows
     const total = allForStats.length;
     const distribution: Record<number, number> = { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 };
     let ratingSum = 0;
@@ -115,9 +154,9 @@ export async function GET(request: NextRequest) {
       }
     });
 
-    const avgRating = total > 0 ? (ratingSum / total).toFixed(1) : "5.0";
+    const avgRating = total > 0 ? (ratingSum / total).toFixed(1) : "0.0";
     const positiveReviews = (distribution[5] || 0) + (distribution[4] || 0);
-    const positivePercentage = total > 0 ? Math.round((positiveReviews / total) * 100) : 100;
+    const positivePercentage = total > 0 ? Math.round((positiveReviews / total) * 100) : 0;
 
     const topTags = Object.entries(tagCounts)
       .sort((a, b) => b[1] - a[1])

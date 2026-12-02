@@ -3,6 +3,11 @@ import { prisma } from "@/lib/prisma";
 import { OrderStatus, PaymentMethod, OrderSource } from "@prisma/client";
 import { notifyOrderStatusChange } from "@/lib/events";
 import { sendWebPush } from "@/lib/webpush";
+import {
+  computeTableOccupancy,
+  LIVE_TABLE_ORDER_STATUSES,
+  syncTableStatus,
+} from "@/lib/tableOccupancy";
 
 export const dynamic = "force-dynamic";
 
@@ -571,6 +576,10 @@ export async function PATCH(request: NextRequest) {
         }
       }
 
+      if ((finalStatus === OrderStatus.COMPLETED || finalStatus === OrderStatus.CANCELLED) && currentOrder.tableId) {
+        await syncTableStatus(tx, currentOrder.tableId);
+      }
+
       return order;
     });
 
@@ -739,91 +748,6 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // Session resolution for Dine-In
-    let session = null;
-    const isSplitGroup = Boolean(body.isSplitGroup);
-    const splitSuffix = body.splitSuffix ? String(body.splitSuffix).trim().toUpperCase() : "";
-    const targetSessionId = body.targetSessionId ? Number(body.targetSessionId) : null;
-    const splitLabel = isSplitGroup && splitSuffix && table ? `${table.tableNumber}-${splitSuffix}` : null;
-
-    if (isDineIn && table) {
-      if (targetSessionId) {
-        // Targeted re-order for a specific active session
-        session = await prisma.session.findUnique({
-          where: { id: targetSessionId },
-          include: {
-            orders: { include: { bill: true } },
-          },
-        });
-      } else if (!isSplitGroup) {
-        // Normal re-order / addition to existing bill: reuse latest active session
-        const activeSession = await prisma.session.findFirst({
-          where: {
-            tableId: table.id,
-            hotelId: hotel.id,
-            isActive: true,
-            closedAt: null,
-          },
-          include: {
-            orders: {
-              include: { bill: true },
-            },
-          },
-          orderBy: { startedAt: "desc" },
-        });
-
-        if (activeSession) {
-          const hasPaidBill = activeSession.orders.some((o) => o.bill?.paymentStatus === "PAID");
-          const hasLiveOrders = activeSession.orders.some((o) =>
-            ["PENDING", "ACCEPTED", "PREPARING", "READY", "SERVED"].includes(o.status)
-          );
-
-          if (!hasPaidBill && (!activeSession.billRequested || hasLiveOrders)) {
-            session = activeSession;
-          } else {
-            await prisma.session.update({
-              where: { id: activeSession.id },
-              data: { isActive: false, closedAt: new Date() },
-            });
-          }
-        }
-      }
-
-      // If isSplitGroup is true OR no active session was resolved, create a brand-new session
-      if (!session) {
-        const lastSession = await prisma.session.findFirst({
-          where: { hotelId: hotel.id },
-          orderBy: { id: "desc" },
-          select: { sessionCode: true },
-        });
-
-        let nextSessionNum = 1;
-        if (lastSession?.sessionCode) {
-          const match = lastSession.sessionCode.match(/\d+/);
-          if (match) {
-            nextSessionNum = parseInt(match[0], 10) + 1;
-          }
-        }
-
-        let sessionCode = `SES-${String(nextSessionNum).padStart(3, "0")}`;
-        while (await prisma.session.findUnique({ where: { sessionCode } })) {
-          nextSessionNum++;
-          sessionCode = `SES-${String(nextSessionNum).padStart(3, "0")}`;
-        }
-
-        session = await prisma.session.create({
-          data: {
-            hotelId: hotel.id,
-            tableId: table.id,
-            customerId: customer?.id || null,
-            sessionCode,
-            guestCount: Math.max(1, Number(guestCount) || 1),
-            isActive: true,
-          },
-        });
-      }
-    }
-
     // Fetch product pricing
     const productIds = items.map((i: any) => Number(i.productId)).filter((id: number) => !isNaN(id));
     const dbProducts = await prisma.product.findMany({
@@ -836,7 +760,16 @@ export async function POST(request: NextRequest) {
     const productMap = new Map(dbProducts.map((p) => [p.id, p]));
 
     let subtotal = 0;
-    const orderItemsData = [];
+    const orderItemsData: Array<{
+      productId: number;
+      productName: string;
+      unitPrice: number;
+      quantity: number;
+      subtotal: number;
+      specialInstructions: string | null;
+      isVeg: boolean;
+      imageUrl: string;
+    }> = [];
 
     for (const item of items) {
       const product = productMap.get(Number(item.productId));
@@ -867,78 +800,265 @@ export async function POST(request: NextRequest) {
     const taxAmount = Number(((subtotal * taxRate) / 100).toFixed(2));
     const totalAmount = Number((subtotal + taxAmount).toFixed(2));
 
-    // Generate sequential order number ORD-xxx
-    const lastOrder = await prisma.order.findFirst({
-      where: { hotelId: hotel.id },
-      orderBy: { id: "desc" },
-      select: { orderNumber: true },
-    });
-
-    let nextOrderNum = 1;
-    if (lastOrder?.orderNumber) {
-      const match = lastOrder.orderNumber.match(/\d+/);
-      if (match) {
-        nextOrderNum = parseInt(match[0], 10) + 1;
-      }
-    }
-
-    let orderNumber = `ORD-${String(nextOrderNum).padStart(3, "0")}`;
-    while (await prisma.order.findUnique({ where: { orderNumber } })) {
-      nextOrderNum++;
-      orderNumber = `ORD-${String(nextOrderNum).padStart(3, "0")}`;
-    }
-
+    const requestedGuests = isDineIn ? Math.max(1, parseInt(String(guestCount), 10) || 1) : 1;
     const initialStatus = status === "PENDING" ? OrderStatus.PENDING : OrderStatus.ACCEPTED;
     const targetSource = isDineIn ? OrderSource.DINE_IN : OrderSource.TAKEAWAY;
+    const isSplitGroup = Boolean(body.isSplitGroup);
+    const splitSuffix = body.splitSuffix ? String(body.splitSuffix).trim().toUpperCase() : "";
+    const targetSessionId = body.targetSessionId ? Number(body.targetSessionId) : null;
+    const splitLabel = isSplitGroup && splitSuffix && table ? `${table.tableNumber}-${splitSuffix}` : null;
 
-    const newOrder = await prisma.order.create({
-      data: {
-        orderNumber,
-        hotelId: hotel.id,
-        tableId: isDineIn && table ? table.id : null,
-        sessionId: isDineIn && session ? session.id : null,
-        customerId: customer?.id || null,
-        customerName: finalCustomerName,
-        customerPhone: finalCustomerPhone,
-        guestCount: isDineIn ? Math.max(1, Number(guestCount) || 1) : 1,
-        status: initialStatus,
-        orderSource: targetSource,
-        externalOrderId: splitLabel || undefined,
-        subtotal,
-        taxRate,
-        taxAmount,
-        discountAmount: 0,
-        totalAmount,
-        specialInstructions: specialInstructions?.trim() || null,
-        items: {
-          create: orderItemsData,
-        },
-        statusHistory: {
-          create: [
-            {
-              status: initialStatus,
-              note: isSplitGroup
-                ? `Split table order placed for ${splitLabel}.`
-                : `Manual order placed by staff for ${isDineIn ? table?.tableNumber : "Takeaway"}.`,
+    const txResult = await prisma.$transaction(async (tx) => {
+      let session = null;
+      let effectiveGuestCount = requestedGuests;
+
+      if (isDineIn && table) {
+        // Lock the table row so simultaneous orders cannot exceed capacity
+        const lockedTable = await tx.hotelTable.update({
+          where: { id: table.id },
+          data: { updatedAt: new Date() },
+          select: { id: true, capacity: true, status: true, tableNumber: true },
+        });
+
+        const liveOrdersOnTable = await tx.order.findMany({
+          where: {
+            tableId: table.id,
+            status: { in: LIVE_TABLE_ORDER_STATUSES },
+          },
+          select: {
+            id: true,
+            sessionId: true,
+            guestCount: true,
+            session: { select: { guestCount: true } },
+          },
+        });
+
+        const metrics = computeTableOccupancy(
+          lockedTable.capacity,
+          lockedTable.status,
+          liveOrdersOnTable
+        );
+
+        if (targetSessionId) {
+          session = await tx.session.findUnique({
+            where: { id: targetSessionId },
+            include: {
+              orders: { include: { bill: true } },
             },
-          ],
+          });
+          if (session && session.tableId !== table.id) {
+            return {
+              errorStatus: 400 as const,
+              errorBody: { error: "Selected session does not belong to this table." },
+            };
+          }
+        } else if (!isSplitGroup) {
+          const activeSession = await tx.session.findFirst({
+            where: {
+              tableId: table.id,
+              hotelId: hotel.id,
+              isActive: true,
+              closedAt: null,
+            },
+            include: {
+              orders: {
+                include: { bill: true },
+              },
+            },
+            orderBy: { startedAt: "desc" },
+          });
+
+          if (activeSession) {
+            const hasPaidBill = activeSession.orders.some((o) => o.bill?.paymentStatus === "PAID");
+            const hasLiveOrders = activeSession.orders.some((o) =>
+              LIVE_TABLE_ORDER_STATUSES.includes(o.status)
+            );
+
+            if (!hasPaidBill && (!activeSession.billRequested || hasLiveOrders)) {
+              session = activeSession;
+            } else {
+              await tx.session.update({
+                where: { id: activeSession.id },
+                data: { isActive: false, closedAt: new Date() },
+              });
+            }
+          }
+        }
+
+        const existingSessionSeats = session
+          ? metrics.partySeatsByKey.get(`session_${session.id}`) ?? 0
+          : 0;
+
+        if (session && existingSessionSeats > 0) {
+          // Existing seated party adding to current bill: validate against remaining seats not held by other parties
+          const otherOccupied = Math.max(0, metrics.occupiedSeats - existingSessionSeats);
+          const maxForSession = Math.max(0, metrics.capacity - otherOccupied);
+
+          if (requestedGuests > maxForSession && requestedGuests > existingSessionSeats) {
+            return {
+              errorStatus: 400 as const,
+              errorBody: {
+                error:
+                  maxForSession <= 0
+                    ? `${table.tableNumber} has no free seats to expand this party (capacity ${metrics.capacity}).`
+                    : `Only ${maxForSession} seat(s) available for this party at ${table.tableNumber} (capacity ${metrics.capacity}).`,
+                availableSeats: maxForSession,
+                capacity: metrics.capacity,
+                occupiedSeats: metrics.occupiedSeats,
+              },
+            };
+          }
+
+          effectiveGuestCount = Math.max(
+            1,
+            Math.min(requestedGuests, Math.max(existingSessionSeats, maxForSession))
+          );
+
+          if (effectiveGuestCount > (session.guestCount || 1)) {
+            await tx.session.update({
+              where: { id: session.id },
+              data: { guestCount: effectiveGuestCount },
+            });
+          }
+        } else {
+          // Fresh seating or Split Table new group: enforce available seat capacity
+          if (metrics.isReserved) {
+            return {
+              errorStatus: 400 as const,
+              errorBody: {
+                error: `${table.tableNumber} is currently RESERVED. Reset the table to Available before seating guests.`,
+              },
+            };
+          }
+
+          if (metrics.availableSeats < requestedGuests) {
+            return {
+              errorStatus: 400 as const,
+              errorBody: {
+                error:
+                  metrics.availableSeats === 0
+                    ? `${table.tableNumber} is completely full (${metrics.occupiedSeats}/${metrics.capacity} seats occupied). Cannot seat a new group.`
+                    : `Only ${metrics.availableSeats} seat(s) free at ${table.tableNumber} (capacity ${metrics.capacity}). Cannot seat ${requestedGuests} guest(s).`,
+                availableSeats: metrics.availableSeats,
+                capacity: metrics.capacity,
+                occupiedSeats: metrics.occupiedSeats,
+              },
+            };
+          }
+
+          effectiveGuestCount = requestedGuests;
+        }
+
+        // Create a new session if none resolved
+        if (!session) {
+          const lastSession = await tx.session.findFirst({
+            where: { hotelId: hotel.id },
+            orderBy: { id: "desc" },
+            select: { sessionCode: true },
+          });
+
+          let nextSessionNum = 1;
+          if (lastSession?.sessionCode) {
+            const match = lastSession.sessionCode.match(/\d+/);
+            if (match) {
+              nextSessionNum = parseInt(match[0], 10) + 1;
+            }
+          }
+
+          let sessionCode = `SES-${String(nextSessionNum).padStart(3, "0")}`;
+          while (await tx.session.findUnique({ where: { sessionCode } })) {
+            nextSessionNum++;
+            sessionCode = `SES-${String(nextSessionNum).padStart(3, "0")}`;
+          }
+
+          session = await tx.session.create({
+            data: {
+              hotelId: hotel.id,
+              tableId: table.id,
+              customerId: customer?.id || null,
+              sessionCode,
+              guestCount: effectiveGuestCount,
+              isActive: true,
+            },
+          });
+        }
+      }
+
+      // Generate sequential order number ORD-xxx
+      const lastOrder = await tx.order.findFirst({
+        where: { hotelId: hotel.id },
+        orderBy: { id: "desc" },
+        select: { orderNumber: true },
+      });
+
+      let nextOrderNum = 1;
+      if (lastOrder?.orderNumber) {
+        const match = lastOrder.orderNumber.match(/\d+/);
+        if (match) {
+          nextOrderNum = parseInt(match[0], 10) + 1;
+        }
+      }
+
+      let orderNumber = `ORD-${String(nextOrderNum).padStart(3, "0")}`;
+      while (await tx.order.findUnique({ where: { orderNumber } })) {
+        nextOrderNum++;
+        orderNumber = `ORD-${String(nextOrderNum).padStart(3, "0")}`;
+      }
+
+      const newOrder = await tx.order.create({
+        data: {
+          orderNumber,
+          hotelId: hotel.id,
+          tableId: isDineIn && table ? table.id : null,
+          sessionId: isDineIn && session ? session.id : null,
+          customerId: customer?.id || null,
+          customerName: finalCustomerName,
+          customerPhone: finalCustomerPhone,
+          guestCount: effectiveGuestCount,
+          status: initialStatus,
+          orderSource: targetSource,
+          externalOrderId: splitLabel || undefined,
+          subtotal,
+          taxRate,
+          taxAmount,
+          discountAmount: 0,
+          totalAmount,
+          specialInstructions: specialInstructions?.trim() || null,
+          items: {
+            create: orderItemsData,
+          },
+          statusHistory: {
+            create: [
+              {
+                status: initialStatus,
+                note: isSplitGroup
+                  ? `Split table order placed for ${splitLabel}.`
+                  : `Manual order placed by staff for ${isDineIn ? table?.tableNumber : "Takeaway"}.`,
+              },
+            ],
+          },
         },
-      },
-      include: {
-        items: true,
-        table: true,
-        session: true,
-        statusHistory: true,
-      },
+        include: {
+          items: true,
+          table: true,
+          session: true,
+          statusHistory: true,
+        },
+      });
+
+      // Synchronize table status strictly from real seat occupancy (OCCUPIED only when full)
+      if (isDineIn && table) {
+        await syncTableStatus(tx, table.id);
+      }
+
+      return { newOrder, session };
     });
 
-    // Mark table as OCCUPIED if dine-in
-    if (isDineIn && table) {
-      await prisma.hotelTable.update({
-        where: { id: table.id },
-        data: { status: "OCCUPIED" },
-      });
+    if ("errorStatus" in txResult) {
+      return NextResponse.json(txResult.errorBody, { status: txResult.errorStatus });
     }
+
+    const { newOrder, session } = txResult;
 
     // Broadcast real-time SSE event
     notifyOrderStatusChange({

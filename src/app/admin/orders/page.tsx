@@ -75,6 +75,38 @@ export interface GroupedSession {
   otp?: string | null;
 }
 
+/** Format elapsed order time compactly so large durations stay single-line inside card headers. */
+function formatOrderAge(createdAt: string | Date): string {
+  const createdMs = new Date(createdAt).getTime();
+  if (Number.isNaN(createdMs)) return "Just now";
+
+  const diffMin = Math.floor((Date.now() - createdMs) / 60000);
+  if (diffMin <= 0) return "Just now";
+  if (diffMin < 60) return `${diffMin}m ago`;
+
+  const diffHours = Math.floor(diffMin / 60);
+  const remMins = diffMin % 60;
+  if (diffHours < 24) {
+    return remMins > 0 ? `${diffHours}h ${remMins}m ago` : `${diffHours}h ago`;
+  }
+
+  const diffDays = Math.floor(diffHours / 24);
+  const remHours = diffHours % 24;
+  if (diffDays < 30) {
+    return remHours > 0 ? `${diffDays}d ${remHours}h ago` : `${diffDays}d ago`;
+  }
+
+  const diffMonths = Math.floor(diffDays / 30);
+  const remDays = diffDays % 30;
+  if (diffMonths < 12) {
+    return remDays > 0 ? `${diffMonths}mo ${remDays}d ago` : `${diffMonths}mo ago`;
+  }
+
+  const diffYears = Math.floor(diffMonths / 12);
+  const remMonths = diffMonths % 12;
+  return remMonths > 0 ? `${diffYears}y ${remMonths}mo ago` : `${diffYears}y ago`;
+}
+
 // Group orders by session for unified table operations & history
 function groupOrdersBySession(orderList: any[]): GroupedSession[] {
   const map = new Map<string, GroupedSession>();
@@ -676,13 +708,13 @@ export default function LiveOrdersPage() {
   return (
     <div className="space-y-6">
       {/* Top Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-[#E5E2D9] pb-4">
-        <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E2D9] pb-4">
+        <div className="flex items-center gap-2 min-w-0">
           {/* Aesthetic Rounded Pill Navigation Bar */}
-          <nav className="inline-flex items-center p-1 bg-stone-200/50 backdrop-blur-md rounded-full border border-[#DFDAD0] shadow-inner gap-0.5 sm:gap-1">
+          <nav className="inline-flex flex-wrap items-center p-1 bg-stone-200/50 backdrop-blur-md rounded-full border border-[#DFDAD0] shadow-inner gap-0.5 sm:gap-1 max-w-full">
             {/* Live Orders Active Tab */}
             <div
-              className="flex items-center gap-1.5 px-3.5 py-1 rounded-full text-[11px] font-black bg-gradient-to-r from-[#12372A] via-[#164333] to-[#12372A] text-white shadow-sm ring-1 ring-[#C9A227]/40 transition-all duration-200"
+              className="flex items-center gap-1.5 px-3.5 py-1 rounded-full text-[11px] font-black bg-gradient-to-r from-[#12372A] via-[#164333] to-[#12372A] text-white shadow-sm ring-1 ring-[#C9A227]/40 transition-all duration-200 whitespace-nowrap"
             >
               <span className="relative flex h-2 w-2">
                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
@@ -697,7 +729,7 @@ export default function LiveOrdersPage() {
             {/* Order History Link */}
             <Link
               href="/admin/orders/history"
-              className="flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold text-stone-600 hover:text-[#12372A] hover:bg-white/90 hover:shadow-xs transition-all duration-200 cursor-pointer group"
+              className="flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold text-stone-600 hover:text-[#12372A] hover:bg-white/90 hover:shadow-xs transition-all duration-200 cursor-pointer group whitespace-nowrap"
               title="View archived order history"
             >
               <History className="w-3 h-3 text-[#C9A227] group-hover:rotate-[-20deg] transition-transform" />
@@ -707,7 +739,7 @@ export default function LiveOrdersPage() {
             {/* Bills Quick Link */}
             <Link
               href="/admin/bills"
-              className="hidden sm:flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold text-stone-500 hover:text-[#12372A] hover:bg-white/90 hover:shadow-xs transition-all duration-200 cursor-pointer"
+              className="hidden sm:flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold text-stone-500 hover:text-[#12372A] hover:bg-white/90 hover:shadow-xs transition-all duration-200 cursor-pointer whitespace-nowrap"
               title="Settled Bills and Invoices"
             >
               <Receipt className="w-3 h-3 text-stone-500" />
@@ -716,9 +748,9 @@ export default function LiveOrdersPage() {
           </nav>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
           {/* Search */}
-          <div className="relative w-56 sm:w-64">
+          <div className="relative flex-1 min-w-[180px] sm:flex-initial sm:w-64">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[#6B7280]" />
             <input
               type="text"
@@ -968,9 +1000,7 @@ export default function LiveOrdersPage() {
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
               {incomingOrders.map((order) => {
-                const orderAgeMin = Math.floor(
-                  (Date.now() - new Date(order.createdAt).getTime()) / 60000
-                );
+                const orderAgeLabel = formatOrderAge(order.createdAt);
 
                 return (
                   <div
@@ -978,9 +1008,9 @@ export default function LiveOrdersPage() {
                     className="bg-white rounded-3xl border-2 border-[#C9A227] shadow-md p-5 flex flex-col h-[520px] relative overflow-hidden transition-all"
                   >
                     {/* Header */}
-                    <div className="flex items-start justify-between shrink-0 pb-3 border-b border-[#E5E2D9]/60">
-                      <div>
-                        <div className="flex items-center gap-2">
+                    <div className="flex items-start justify-between gap-3 shrink-0 pb-3 border-b border-[#E5E2D9]/60">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2 flex-wrap">
                           <OrderSourceBadge
                             source={order.orderSource}
                             externalOrderId={order.externalOrderId}
@@ -990,18 +1020,18 @@ export default function LiveOrdersPage() {
                             riderStatus={order.riderStatus}
                             otp={order.otp}
                           />
-                          <span className="text-xs font-black text-[#171717]">
+                          <span className="text-xs font-black text-[#171717] whitespace-nowrap">
                             #{order.orderNumber}
                           </span>
                         </div>
-                        <div className="flex items-center gap-3 text-xs text-[#6B7280] mt-1.5 font-medium">
-                          <span className="flex items-center gap-1">
-                            <User className="w-3 h-3 text-[#12372A]" />
-                            {order.customerName}
+                        <div className="flex items-center flex-wrap gap-x-2.5 gap-y-1 text-xs text-[#6B7280] mt-1.5 font-medium min-w-0">
+                          <span className="inline-flex items-center gap-1 min-w-0 max-w-full">
+                            <User className="w-3 h-3 text-[#12372A] shrink-0" />
+                            <span className="truncate">{order.customerName}</span>
                           </span>
-                          <span className="flex items-center gap-1">
-                            <Phone className="w-3 h-3 text-[#12372A]" />
-                            {order.customerPhone}
+                          <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                            <Phone className="w-3 h-3 text-[#12372A] shrink-0" />
+                            <span>{order.customerPhone}</span>
                           </span>
                           {order.customerPhone && (
                             <a
@@ -1009,7 +1039,7 @@ export default function LiveOrdersPage() {
                               target="_blank"
                               rel="noopener noreferrer"
                               onClick={(e) => e.stopPropagation()}
-                              className="px-2 py-0.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-bold inline-flex items-center gap-1 shadow-2xs transition"
+                              className="px-2 py-0.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-bold inline-flex items-center gap-1 shadow-2xs transition shrink-0 whitespace-nowrap"
                               title="Chat on WhatsApp"
                             >
                               <span>📲</span>
@@ -1018,20 +1048,23 @@ export default function LiveOrdersPage() {
                           )}
                         </div>
                         {order.session && (
-                          <div className="text-[10px] text-[#C9A227] font-bold mt-1">
+                          <div className="text-[10px] text-[#C9A227] font-bold mt-1 truncate">
                             Session: {order.session.sessionCode} (Table Session)
                           </div>
                         )}
                       </div>
 
-                      <div className="text-right">
-                        <div className="text-sm font-black text-[#12372A]">
+                      <div className="text-right shrink-0 flex flex-col items-end">
+                        <div className="text-sm font-black text-[#12372A] whitespace-nowrap">
                           {currency}
                           {order.totalAmount.toFixed(2)}
                         </div>
-                        <span className="text-[10px] text-amber-700 bg-amber-100 border border-amber-300 font-bold px-2 py-0.5 rounded-full inline-flex items-center gap-1 mt-1">
-                          <Clock className="w-2.5 h-2.5" />
-                          {orderAgeMin <= 0 ? "Just now" : `${orderAgeMin}m ago`}
+                        <span
+                          title={new Date(order.createdAt).toLocaleString()}
+                          className="text-[10px] text-amber-700 bg-amber-100 border border-amber-300 font-bold px-2 py-0.5 rounded-full inline-flex items-center gap-1 mt-1 whitespace-nowrap shrink-0"
+                        >
+                          <Clock className="w-2.5 h-2.5 shrink-0" />
+                          <span>{orderAgeLabel}</span>
                         </span>
                       </div>
                     </div>
@@ -1413,14 +1446,14 @@ export default function LiveOrdersPage() {
                             >
                               {/* Batch Header with direct Approve / Serve button */}
                               <div className="flex items-center justify-between gap-2 mb-2 pb-1 border-b border-black/5">
-                                <div className="flex items-center gap-1.5 flex-wrap">
-                                  <span className="font-extrabold text-[#171717] text-xs">
+                                <div className="flex items-center gap-1.5 flex-wrap min-w-0 flex-1">
+                                  <span className="font-extrabold text-[#171717] text-xs whitespace-nowrap">
                                     Batch #{oIdx + 1}
                                   </span>
-                                  <span className="text-[10px] text-stone-500 font-mono font-bold">
+                                  <span className="text-[10px] text-stone-500 font-mono font-bold whitespace-nowrap">
                                     #{ord.orderNumber}
                                   </span>
-                                  <span className="text-[10px] text-[#6B7280]">
+                                  <span className="text-[10px] text-[#6B7280] whitespace-nowrap">
                                     {new Date(ord.createdAt).toLocaleTimeString([], {
                                       hour: "2-digit",
                                       minute: "2-digit",

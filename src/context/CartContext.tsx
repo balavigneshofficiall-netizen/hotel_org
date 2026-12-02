@@ -1,6 +1,6 @@
 "use client";
 
-import React, { createContext, useContext, useState, useEffect, useCallback } from "react";
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from "react";
 import { ProductData, CartItem } from "@/types";
 
 interface CartContextType {
@@ -32,8 +32,21 @@ interface CartContextType {
   setTableNumber: (tableNum: string | null) => void;
   guestCount: number;
   setGuestCount: (count: number) => void;
+  hasHydrated: boolean;
+  checkedInTable: string | null;
+  checkedInTokens: string[];
+  markTableCheckedIn: (token: string) => void;
   clearSession: () => void;
   customerLogout: () => void;
+}
+
+function persistTableCookie(token: string | null) {
+  if (typeof document === "undefined") return;
+  if (token) {
+    document.cookie = `annapoorna_table_token=${encodeURIComponent(token)}; path=/; max-age=86400; SameSite=Lax`;
+  } else {
+    document.cookie = `annapoorna_table_token=; path=/; max-age=0`;
+  }
 }
 
 const CartContext = createContext<CartContextType | undefined>(undefined);
@@ -51,16 +64,35 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
   const [tableNumber, setTableNumberState] = useState<string | null>(null);
   const [guestCount, setGuestCountState] = useState<number>(1);
   const [hasHydrated, setHasHydrated] = useState(false);
+  const [checkedInTable, setCheckedInTableState] = useState<string | null>(null);
+  const [checkedInTokens, setCheckedInTokens] = useState<string[]>([]);
+  const activeOrderRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    activeOrderRef.current = activeOrderNumber;
+  }, [activeOrderNumber]);
+
+  const markTableCheckedIn = useCallback((token: string) => {
+    if (!token) return;
+    setCheckedInTableState(token);
+    setCheckedInTokens((prev) => (prev.includes(token) ? prev : [...prev, token]));
+    try {
+      sessionStorage.setItem(`annapoorna_checkedin_${token}`, "true");
+      localStorage.setItem("annapoorna_checked_in_table", token);
+    } catch {}
+  }, []);
 
   // Set table token with automatic cross-table session switching protection
   const setTableToken = useCallback((newToken: string | null) => {
     setTableTokenState((prev) => {
+      if (newToken === prev) return prev;
+
       // If table has changed (e.g. was on Table 01, now customer scans Table 04 QR)
       if (newToken && prev && newToken !== prev) {
         // STRICT LOCK: If customer currently has an active order in tracking, DO NOT ALLOW TABLE SWITCHING!
         const savedOrder = typeof window !== "undefined" ? localStorage.getItem("annapoorna_active_order") : null;
-        if (activeOrderNumber || savedOrder) {
-          console.warn(`[CartContext] Blocked table switch from ${prev} to ${newToken} because active order #${activeOrderNumber || savedOrder} is present!`);
+        if (activeOrderRef.current || savedOrder) {
+          console.warn(`[CartContext] Blocked table switch from ${prev} to ${newToken} because active order #${activeOrderRef.current || savedOrder} is present!`);
           return prev;
         }
 
@@ -70,16 +102,12 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
       if (newToken) {
         try {
           localStorage.setItem("annapoorna_table_token", newToken);
-          if (typeof document !== "undefined") {
-            document.cookie = `annapoorna_table_token=${encodeURIComponent(newToken)}; path=/; max-age=86400; SameSite=Lax`;
-          }
+          persistTableCookie(newToken);
         } catch {}
       } else {
         try {
           localStorage.removeItem("annapoorna_table_token");
-          if (typeof document !== "undefined") {
-            document.cookie = `annapoorna_table_token=; path=/; max-age=0`;
-          }
+          persistTableCookie(null);
         } catch {}
       }
       return newToken;
@@ -124,13 +152,26 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
       const savedOrderId = localStorage.getItem("annapoorna_order_id");
       if (savedOrderId) setActiveOrderId(savedOrderId);
       const savedTableToken = localStorage.getItem("annapoorna_table_token");
-      if (savedTableToken) setTableTokenState(savedTableToken);
+      if (savedTableToken) {
+        setTableTokenState(savedTableToken);
+        persistTableCookie(savedTableToken);
+      }
       const savedHotelSlug = localStorage.getItem("annapoorna_hotel_slug");
       if (savedHotelSlug) setHotelSlugState(savedHotelSlug);
       const savedTableNumber = localStorage.getItem("annapoorna_table_number");
       if (savedTableNumber) setTableNumberState(savedTableNumber);
       const savedGuestCount = localStorage.getItem("annapoorna_guest_count");
       if (savedGuestCount) setGuestCountState(Math.max(1, parseInt(savedGuestCount, 10) || 1));
+      const savedCheckedInTable = localStorage.getItem("annapoorna_checked_in_table");
+      if (savedCheckedInTable) setCheckedInTableState(savedCheckedInTable);
+      const sessionTokens: string[] = [];
+      for (let i = 0; i < sessionStorage.length; i++) {
+        const key = sessionStorage.key(i);
+        if (key && key.startsWith("annapoorna_checkedin_") && sessionStorage.getItem(key) === "true") {
+          sessionTokens.push(key.replace("annapoorna_checkedin_", ""));
+        }
+      }
+      if (sessionTokens.length > 0) setCheckedInTokens(sessionTokens);
     } catch {
       // ignore
     } finally {
@@ -194,6 +235,32 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
     }
   }, [activeOrderId, hasHydrated]);
 
+  // Clear everything when session is closed (bill settled)
+  const clearSession = useCallback(() => {
+    activeOrderRef.current = null;
+    setItems((prev) => (prev.length > 0 ? [] : prev));
+    setActiveOrderNumber((prev) => (prev !== null ? null : prev));
+    setActiveSessionId((prev) => (prev !== null ? null : prev));
+    setActiveOrderId((prev) => (prev !== null ? null : prev));
+    setCheckedInTableState(null);
+    setCheckedInTokens([]);
+    try {
+      localStorage.removeItem("annapoorna_cart");
+      localStorage.removeItem("annapoorna_active_order");
+      localStorage.removeItem("annapoorna_session_id");
+      localStorage.removeItem("annapoorna_order_id");
+      localStorage.removeItem("annapoorna_checked_in_table");
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith("annapoorna_bill_requested_")) {
+          localStorage.removeItem(key);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
   // Check if saved active order is already completed/paid, and clear it if so
   useEffect(() => {
     if (!hasHydrated || !activeOrderNumber) return;
@@ -209,8 +276,8 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
           const bill = data.sessionData?.bill || order?.bill;
 
           const liveStatuses = ["PENDING", "ACCEPTED", "PREPARING", "READY", "SERVED"];
-          const hasLiveSessionOrders = session?.orders?.some((o: any) =>
-            liveStatuses.includes(o.status)
+          const hasLiveSessionOrders = session?.orders?.some(
+            (o: { status?: string }) => o.status && liveStatuses.includes(o.status)
           );
           const isOrderLive = order?.status ? liveStatuses.includes(order.status) : false;
 
@@ -221,6 +288,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
 
           const isDone =
             order?.status === "COMPLETED" ||
+            order?.status === "CANCELLED" ||
             session?.isActive === false ||
             Boolean(session?.closedAt) ||
             bill?.paymentStatus === "PAID";
@@ -240,7 +308,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
     return () => {
       isMounted = false;
     };
-  }, [hasHydrated, activeOrderNumber]);
+  }, [hasHydrated, activeOrderNumber, clearSession]);
 
   // Sync active order by phone number (Enforces 1 customer in 1 table rule)
   useEffect(() => {
@@ -262,10 +330,11 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
               localStorage.setItem("annapoorna_order_id", String(data.activeOrder.id));
               localStorage.setItem("annapoorna_table_token", data.activeOrder.tableToken);
               localStorage.setItem("annapoorna_table_number", data.activeOrder.tableNumber);
+              persistTableCookie(data.activeOrder.tableToken);
             } catch {}
           }
         }
-      } catch (err) {
+      } catch {
         // ignore
       }
     }
@@ -317,28 +386,15 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  // Clear everything when session is closed (bill settled)
-  const clearSession = useCallback(() => {
-    setItems((prev) => (prev.length > 0 ? [] : prev));
-    setActiveOrderNumber((prev) => (prev !== null ? null : prev));
-    setActiveSessionId((prev) => (prev !== null ? null : prev));
-    setActiveOrderId((prev) => (prev !== null ? null : prev));
-    try {
-      localStorage.removeItem("annapoorna_cart");
-      localStorage.removeItem("annapoorna_active_order");
-      localStorage.removeItem("annapoorna_session_id");
-      localStorage.removeItem("annapoorna_order_id");
-    } catch {
-      // ignore
-    }
-  }, []);
-
   const customerLogout = useCallback(() => {
     setCustomerName("");
     setCustomerPhone("");
+    setCheckedInTableState(null);
+    setCheckedInTokens([]);
     try {
       localStorage.removeItem("annapoorna_cust_name");
       localStorage.removeItem("annapoorna_cust_phone");
+      localStorage.removeItem("annapoorna_checked_in_table");
     } catch {
       // ignore
     }
@@ -385,6 +441,10 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
       setTableNumber,
       guestCount,
       setGuestCount,
+      hasHydrated,
+      checkedInTable,
+      checkedInTokens,
+      markTableCheckedIn,
       clearSession,
       customerLogout,
     }),
@@ -411,6 +471,10 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
       setTableNumber,
       guestCount,
       setGuestCount,
+      hasHydrated,
+      checkedInTable,
+      checkedInTokens,
+      markTableCheckedIn,
       clearSession,
       customerLogout,
     ]

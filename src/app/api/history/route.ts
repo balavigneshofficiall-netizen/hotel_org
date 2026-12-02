@@ -60,6 +60,9 @@ export async function GET(request: NextRequest) {
           sessionId: order.sessionId || null,
           sessionCode: order.session?.sessionCode || `ORD-${order.orderNumber}`,
           tableNumber: order.table?.tableNumber || "Dining Table",
+          tableToken: order.table?.qrCodeToken || null,
+          hotelSlug: order.hotel?.slug || "hotel-annapoorna",
+          billRequested: Boolean(order.session?.billRequested),
           createdAt: order.createdAt,
           closedAt: order.session?.closedAt || (order.bill?.paidAt) || null,
           status:

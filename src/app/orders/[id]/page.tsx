@@ -9,7 +9,6 @@ import PushNotificationPrompt from "@/components/PushNotificationPrompt";
 import { OrderDetailSkeleton } from "@/components/LoadingSkeleton";
 import { ErrorState } from "@/components/EmptyState";
 import { useCart } from "@/context/CartContext";
-import CustomerFeedbackCard from "@/components/orders/CustomerFeedbackCard";
 import {
   ArrowLeft,
   ArrowRight,
@@ -138,17 +137,37 @@ export default function OrderTrackingPage({
   const [fbTags, setFbTags] = useState<string[]>([]);
   const [fbComment, setFbComment] = useState("");
   const [feedbackSaved, setFeedbackSaved] = useState(false);
+  const [hasSubmittedFeedback, setHasSubmittedFeedback] = useState(false);
 
   const [isRefreshing, setIsRefreshing] = useState(false);
 
-  // Check if bill payment is completed across order / session (declared at top level)
-  const isBillPaid = Boolean(
-    order?.bill?.paymentStatus === "PAID" ||
-    (sessionData as any)?.bill?.paymentStatus === "PAID" ||
-    order?.status === OrderStatus.COMPLETED ||
-    (sessionData?.session && sessionData.session.isActive === false) ||
-    Boolean(sessionData?.session?.closedAt)
+  // Check if bill payment is completed across order / session (only when no live orders remain in session)
+  const hasLiveSessionOrders = Boolean(
+    sessionData?.session?.orders?.some(
+      (o) =>
+        o.status !== OrderStatus.COMPLETED &&
+        o.status !== OrderStatus.CANCELLED
+    )
   );
+  const isBillPaid = Boolean(
+    !hasLiveSessionOrders &&
+      (order?.bill?.paymentStatus === "PAID" ||
+        (sessionData as { bill?: { paymentStatus?: string } } | null)?.bill
+          ?.paymentStatus === "PAID" ||
+        order?.status === OrderStatus.COMPLETED ||
+        (sessionData?.session && sessionData.session.isActive === false) ||
+        Boolean(sessionData?.session?.closedAt))
+  );
+
+  // Sync stale bill-requested cache whenever server confirms session bill is not requested
+  useEffect(() => {
+    const sid = sessionData?.session?.id || order?.sessionId;
+    if (sid && sessionData?.session?.billRequested === false) {
+      try {
+        localStorage.removeItem(`annapoorna_bill_requested_${sid}`);
+      } catch {}
+    }
+  }, [sessionData?.session, order?.sessionId]);
 
   // When bill payment is completed, automatically clear active order from localStorage & CartContext
   useEffect(() => {
@@ -176,6 +195,9 @@ export default function OrderTrackingPage({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Order not found");
       setOrder(data.order);
+      if (typeof data.hasSubmittedFeedback === "boolean") {
+        setHasSubmittedFeedback(data.hasSubmittedFeedback);
+      }
 
       if (data.sessionData) {
         setSessionData(data.sessionData);
@@ -335,7 +357,7 @@ export default function OrderTrackingPage({
       // If feedback was provided (optional / skippable), submit it
       if (feedbackData && feedbackData.rating > 0) {
         try {
-          await fetch("/api/feedback", {
+          const fbRes = await fetch("/api/feedback", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -350,6 +372,19 @@ export default function OrderTrackingPage({
               comment: feedbackData.comment?.trim() || undefined,
             }),
           });
+          if (fbRes.ok) {
+            setHasSubmittedFeedback(true);
+            setFbRating(5);
+            setFbTags([]);
+            setFbComment("");
+            try {
+              const fbKey = `annapoorna_feedback_done_${activeTrackOrder.orderNumber || order?.id}`;
+              localStorage.setItem(fbKey, "submitted");
+              if (order?.orderNumber && order.orderNumber !== activeTrackOrder.orderNumber) {
+                localStorage.setItem(`annapoorna_feedback_done_${order.orderNumber}`, "submitted");
+              }
+            } catch {}
+          }
         } catch (fErr) {
           console.error("Feedback submit error:", fErr);
         }
@@ -389,9 +424,9 @@ export default function OrderTrackingPage({
 
       setShowCompleteBillModal(false);
       setFeedbackSaved(Boolean(feedbackData && feedbackData.rating > 0));
-      setShowSuccessBillModal(true);
       await fetchSession(targetSessionId);
       await fetchOrder();
+      router.push(`/bill/${order?.id || id}`);
     } catch (err: any) {
       Swal.fire({
         title: "Cannot Complete Bill",
@@ -518,10 +553,13 @@ export default function OrderTrackingPage({
   const sessionOrders = sessionData?.session?.orders || [];
   const isSessionActive = sessionData?.session?.isActive ?? (order.status !== OrderStatus.COMPLETED);
   const targetSessionId = sessionData?.session?.id || order.sessionId;
-  const isBillRequested = Boolean(
-    sessionData?.session?.billRequested ||
-    (typeof window !== "undefined" && targetSessionId && localStorage.getItem(`annapoorna_bill_requested_${targetSessionId}`) === "true")
-  );
+  const isBillRequested = sessionData?.session
+    ? Boolean(sessionData.session.billRequested)
+    : Boolean(
+        typeof window !== "undefined" &&
+          targetSessionId &&
+          localStorage.getItem(`annapoorna_bill_requested_${targetSessionId}`) === "true"
+      );
 
   // Determine active order to display in stepper
   const activeTrackOrder =
@@ -685,16 +723,6 @@ export default function OrderTrackingPage({
           </div>
         </div>
 
-        {/* Customer Feedback Card */}
-        <div className="max-w-md mx-auto w-full">
-          <CustomerFeedbackCard
-            hotelId={order.hotelId}
-            orderId={order.id}
-            orderNumber={activeTrackOrder.orderNumber}
-            tableNumber={order.table?.tableNumber}
-          />
-        </div>
-
         {/* Action CTAs: Receipt & New Order */}
         <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-2 max-w-md mx-auto">
           <Link
@@ -735,8 +763,8 @@ export default function OrderTrackingPage({
   return (
     <div className="w-full px-4 sm:px-6 lg:px-8 py-5 pb-32">
       {/* Top Navbar */}
-      <div className="flex items-center justify-between pb-4 border-b border-black/8 mb-5">
-        <div className="flex items-center gap-3 min-w-0">
+      <div className="flex items-center justify-between gap-2.5 sm:gap-3 pb-4 border-b border-black/8 mb-5">
+        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
           <Link
             href={menuLink}
             aria-label="Back to menu"
@@ -745,31 +773,35 @@ export default function OrderTrackingPage({
             <ArrowLeft className="w-5 h-5 stroke-[2.5]" />
           </Link>
 
-          <div className="min-w-0 text-left">
-            <div className="flex items-center gap-2 flex-wrap">
-              <h1 className="text-xl sm:text-2xl font-black text-[#171717] tracking-tight">
+          <div className="min-w-0 flex-1 text-left">
+            <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+              <h1 className="text-lg sm:text-2xl font-black text-[#171717] tracking-tight whitespace-nowrap">
                 Track Order
               </h1>
-              <span className="px-2.5 py-0.5 rounded-full bg-[#12372A] text-white text-[11px] font-black shadow-xs">
+              <span className="px-2 sm:px-2.5 py-0.5 rounded-full bg-[#12372A] text-white text-[10px] sm:text-[11px] font-black shadow-xs whitespace-nowrap shrink-0">
                 {activeTrackOrder.orderNumber}
               </span>
             </div>
-            <p className="text-[11px] text-[#6B7280] font-semibold flex items-center gap-1.5 mt-0.5 truncate">
+            <p className="text-[11px] text-[#6B7280] font-semibold flex items-center gap-1.5 mt-0.5 min-w-0 overflow-hidden">
               <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
-              <span className="text-[#12372A] font-bold">{order.table?.tableNumber || "Table 08"}</span>
-              <span className="text-black/30">·</span>
-              <span className="truncate">{order.hotel?.name || "Hotel Annapoorna"}</span>
+              <span className="text-[#12372A] font-bold whitespace-nowrap shrink-0">
+                {order.table?.tableNumber || "Table 08"}
+              </span>
+              <span className="text-black/30 shrink-0">·</span>
+              <span className="truncate min-w-0">{order.hotel?.name || "Hotel Annapoorna"}</span>
               {sessionData?.session?.sessionCode && (
                 <>
-                  <span className="text-black/30">·</span>
-                  <span className="text-[#C9A227] font-bold">{sessionData.session.sessionCode}</span>
+                  <span className="text-black/30 shrink-0">·</span>
+                  <span className="text-[#C9A227] font-bold whitespace-nowrap shrink-0">
+                    {sessionData.session.sessionCode}
+                  </span>
                 </>
               )}
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           {/* 1-Tap Refresh Button */}
           <button
             onClick={() => fetchOrder(true)}
@@ -784,14 +816,16 @@ export default function OrderTrackingPage({
             />
           </button>
 
-          <Link
-            href={`/bill/${order.id}`}
-            className="shrink-0 flex items-center gap-1.5 text-xs font-bold text-[#12372A] bg-amber-50 border border-amber-200/80 px-3.5 py-2.5 rounded-2xl shadow-2xs hover:bg-amber-100 transition active:scale-95"
-          >
-            <Receipt className="w-4 h-4 text-[#C9A227]" />
-            <span className="hidden sm:inline">View Bill</span>
-            <span className="sm:hidden">Bill</span>
-          </Link>
+          {(isBillRequested || !isSessionActive) && (
+            <Link
+              href={`/bill/${order.id}`}
+              className="shrink-0 whitespace-nowrap flex items-center gap-1.5 text-xs font-bold text-[#12372A] bg-amber-50 border border-amber-200/80 px-3 sm:px-3.5 py-2.5 rounded-2xl shadow-2xs hover:bg-amber-100 transition active:scale-95"
+            >
+              <Receipt className="w-4 h-4 text-[#C9A227]" />
+              <span className="hidden sm:inline">View Bill</span>
+              <span className="sm:hidden">Bill</span>
+            </Link>
+          )}
         </div>
       </div>
 
@@ -894,7 +928,7 @@ export default function OrderTrackingPage({
           <div className="md:col-span-6 space-y-4">
             <PushNotificationPrompt
               orderNumber={activeTrackOrder.orderNumber}
-              tableId={order.tableId}
+              tableId={order.tableId ?? undefined}
               hotelId={order.hotelId}
               customerPhone={order.customerPhone}
             />
@@ -912,7 +946,9 @@ export default function OrderTrackingPage({
               isBillRequested={isBillRequested}
               isSessionActive={isSessionActive}
               isOrderFullyServed={isOrderFullyServed}
-              onRequestCompleteBill={handleCompleteBillClick}
+              onRequestCompleteBill={
+                orderCount > 0 || !isThisOrderCancelled ? handleCompleteBillClick : undefined
+              }
             />
           </div>
 
@@ -1034,19 +1070,21 @@ export default function OrderTrackingPage({
                 <div className="flex items-center gap-2 pt-1">
                   <Link
                     href={menuLink}
-                    className="flex-1 py-3.5 px-3 rounded-2xl bg-[#FAF9F6] hover:bg-stone-200/60 border border-black/8 text-[#12372A] font-extrabold text-xs shadow-2xs flex items-center justify-center gap-1.5 transition active:scale-95 text-center"
+                    className="flex-1 py-3.5 px-3 rounded-2xl bg-[#FAF9F6] hover:bg-stone-200/60 border border-black/8 text-[#12372A] font-extrabold text-xs shadow-2xs flex items-center justify-center gap-1.5 transition active:scale-95 text-center whitespace-nowrap"
                   >
                     <Plus className="w-3.5 h-3.5 text-[#C9A227]" />
-                    <span>Order More</span>
+                    <span>One More Order</span>
                   </Link>
 
-                  <button
-                    onClick={handleCompleteBillClick}
-                    className="flex-1 py-3.5 px-3 rounded-2xl bg-[#12372A] hover:bg-[#0e2b21] active:scale-95 text-white font-extrabold text-xs shadow-md flex items-center justify-center gap-1.5 transition cursor-pointer whitespace-nowrap"
-                  >
-                    <Receipt className="w-3.5 h-3.5 text-[#C9A227]" />
-                    <span>Complete Bill</span>
-                  </button>
+                  {(orderCount > 0 || !isThisOrderCancelled) && (
+                    <button
+                      onClick={handleCompleteBillClick}
+                      className="flex-1 py-3.5 px-3 rounded-2xl bg-[#12372A] hover:bg-[#0e2b21] active:scale-95 text-white font-extrabold text-xs shadow-md flex items-center justify-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                    >
+                      <Receipt className="w-3.5 h-3.5 text-[#C9A227]" />
+                      <span>Complete Bill</span>
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -1130,124 +1168,151 @@ export default function OrderTrackingPage({
               </div>
             </div>
 
-            {/* OPTIONAL & SKIPPABLE FEEDBACK SECTION */}
-            <div className="pt-3 border-t border-black/8 text-left space-y-2.5">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5">
-                  <Star className="w-3.5 h-3.5 text-amber-500 fill-amber-500" />
-                  <span className="text-xs font-black text-[#171717]">
-                    Rate Your Experience
+            {/* OPTIONAL & SKIPPABLE FEEDBACK SECTION (Hidden once feedback already submitted for this visit) */}
+            {hasSubmittedFeedback ? (
+              <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200/80 text-xs font-bold text-emerald-800 flex items-center justify-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>Thank you! Your feedback has already been recorded.</span>
+              </div>
+            ) : (
+              <div className="pt-3 border-t border-black/8 text-left space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5">
+                    <Star className="w-3.5 h-3.5 text-amber-500 fill-amber-500" />
+                    <span className="text-xs font-black text-[#171717]">
+                      Rate Your Experience
+                    </span>
+                  </div>
+                  <span className="px-2 py-0.5 rounded-full bg-stone-100 text-stone-500 text-[10px] font-bold">
+                    Optional
                   </span>
                 </div>
-                <span className="px-2 py-0.5 rounded-full bg-stone-100 text-stone-500 text-[10px] font-bold">
-                  Optional
-                </span>
-              </div>
 
-              {/* 5-Star Rating */}
-              <div className="flex items-center justify-center gap-1 py-0.5">
-                {[1, 2, 3, 4, 5].map((star) => {
-                  const active =
-                    (fbHoverRating !== null ? fbHoverRating : fbRating) >= star;
-                  return (
-                    <button
-                      key={star}
-                      type="button"
-                      onMouseEnter={() => setFbHoverRating(star)}
-                      onMouseLeave={() => setFbHoverRating(null)}
-                      onClick={() => setFbRating(star)}
-                      className="p-1 transition hover:scale-125 active:scale-95 focus:outline-none cursor-pointer"
-                    >
-                      <Star
-                        className={`w-6 h-6 sm:w-7 sm:h-7 transition-colors ${active
-                            ? "text-amber-400 fill-amber-400 drop-shadow-xs"
-                            : "text-stone-300 fill-stone-100"
+                {/* 5-Star Rating */}
+                <div className="flex items-center justify-center gap-1 py-0.5">
+                  {[1, 2, 3, 4, 5].map((star) => {
+                    const active =
+                      (fbHoverRating !== null ? fbHoverRating : fbRating) >= star;
+                    return (
+                      <button
+                        key={star}
+                        type="button"
+                        onMouseEnter={() => setFbHoverRating(star)}
+                        onMouseLeave={() => setFbHoverRating(null)}
+                        onClick={() => setFbRating(star)}
+                        className="p-1 transition hover:scale-125 active:scale-95 focus:outline-none cursor-pointer"
+                      >
+                        <Star
+                          className={`w-6 h-6 sm:w-7 sm:h-7 transition-colors ${active
+                              ? "text-amber-400 fill-amber-400 drop-shadow-xs"
+                              : "text-stone-300 fill-stone-100"
+                            }`}
+                        />
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Rating Text */}
+                <p className="text-center text-[10px] sm:text-[11px] font-bold text-amber-700">
+                  {fbRating === 5 && "Awesome & Delicious! ⭐"}
+                  {fbRating === 4 && "Very Good 😊"}
+                  {fbRating === 3 && "Good 🙂"}
+                  {fbRating === 2 && "Fair 😐"}
+                  {fbRating === 1 && "Needs Improvement 😕"}
+                  {fbRating === 0 && "Tap stars to rate"}
+                </p>
+
+                {/* Compliment Tags */}
+                <div className="flex flex-wrap gap-1 pt-0.5">
+                  {FEEDBACK_TAGS.map((tag) => {
+                    const isSelected = fbTags.includes(tag);
+                    return (
+                      <button
+                        key={tag}
+                        type="button"
+                        onClick={() =>
+                          setFbTags((prev) =>
+                            prev.includes(tag)
+                              ? prev.filter((t) => t !== tag)
+                              : [...prev, tag]
+                          )
+                        }
+                        className={`text-[10px] font-bold px-2 py-1 rounded-lg border transition cursor-pointer ${isSelected
+                            ? "bg-[#12372A] text-white border-[#12372A] shadow-xs"
+                            : "bg-[#FAF9F6] text-[#4B5563] border-stone-200 hover:bg-stone-100"
                           }`}
-                      />
-                    </button>
-                  );
-                })}
+                      >
+                        {tag}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Optional Comment */}
+                <textarea
+                  value={fbComment}
+                  onChange={(e) => setFbComment(e.target.value)}
+                  placeholder="Any compliments or suggestions for the chef? (Optional)"
+                  rows={2}
+                  className="w-full p-2.5 text-xs bg-[#FAF9F6] border border-black/10 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#12372A]/20 focus:bg-white resize-none text-[#171717]"
+                />
               </div>
+            )}
 
-              {/* Rating Text */}
-              <p className="text-center text-[10px] sm:text-[11px] font-bold text-amber-700">
-                {fbRating === 5 && "Awesome & Delicious! ⭐"}
-                {fbRating === 4 && "Very Good 😊"}
-                {fbRating === 3 && "Good 🙂"}
-                {fbRating === 2 && "Fair 😐"}
-                {fbRating === 1 && "Needs Improvement 😕"}
-                {fbRating === 0 && "Tap stars to rate"}
-              </p>
-
-              {/* Compliment Tags */}
-              <div className="flex flex-wrap gap-1 pt-0.5">
-                {FEEDBACK_TAGS.map((tag) => {
-                  const isSelected = fbTags.includes(tag);
-                  return (
-                    <button
-                      key={tag}
-                      type="button"
-                      onClick={() =>
-                        setFbTags((prev) =>
-                          prev.includes(tag)
-                            ? prev.filter((t) => t !== tag)
-                            : [...prev, tag]
-                        )
-                      }
-                      className={`text-[10px] font-bold px-2 py-1 rounded-lg border transition cursor-pointer ${isSelected
-                          ? "bg-[#12372A] text-white border-[#12372A] shadow-xs"
-                          : "bg-[#FAF9F6] text-[#4B5563] border-stone-200 hover:bg-stone-100"
-                        }`}
-                    >
-                      {tag}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Optional Comment */}
-              <textarea
-                value={fbComment}
-                onChange={(e) => setFbComment(e.target.value)}
-                placeholder="Any compliments or suggestions for the chef? (Optional)"
-                rows={2}
-                className="w-full p-2.5 text-xs bg-[#FAF9F6] border border-black/10 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#12372A]/20 focus:bg-white resize-none text-[#171717]"
-              />
-            </div>
-
-            {/* ACTION BUTTONS (SUBMIT WITH FEEDBACK OR SKIP) */}
+            {/* ACTION BUTTONS */}
             <div className="space-y-2 pt-1">
-              <button
-                type="button"
-                onClick={() =>
-                  handleRequestCompleteBill({
-                    rating: fbRating || 5,
-                    tags: fbTags,
-                    comment: fbComment,
-                  })
-                }
-                disabled={isRequestingBill}
-                className="w-full py-3.5 px-4 rounded-xl bg-[#12372A] hover:bg-[#0e2b21] active:scale-98 text-xs font-black text-white shadow-md flex items-center justify-center gap-2 transition cursor-pointer"
-              >
-                {isRequestingBill ? (
-                  <Loader2 className="w-4 h-4 animate-spin text-[#C9A227]" />
-                ) : (
-                  <>
-                    <span>Submit Feedback & Complete Bill</span>
-                    <ArrowRight className="w-3.5 h-3.5 text-[#C9A227]" />
-                  </>
-                )}
-              </button>
+              {hasSubmittedFeedback ? (
+                <button
+                  type="button"
+                  onClick={() => handleRequestCompleteBill()}
+                  disabled={isRequestingBill}
+                  className="w-full py-3.5 px-4 rounded-xl bg-[#12372A] hover:bg-[#0e2b21] active:scale-98 text-xs font-black text-white shadow-md flex items-center justify-center gap-2 transition cursor-pointer"
+                >
+                  {isRequestingBill ? (
+                    <Loader2 className="w-4 h-4 animate-spin text-[#C9A227]" />
+                  ) : (
+                    <>
+                      <span>Confirm & Complete Bill</span>
+                      <ArrowRight className="w-3.5 h-3.5 text-[#C9A227]" />
+                    </>
+                  )}
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleRequestCompleteBill({
+                        rating: fbRating || 5,
+                        tags: fbTags,
+                        comment: fbComment,
+                      })
+                    }
+                    disabled={isRequestingBill}
+                    className="w-full py-3.5 px-4 rounded-xl bg-[#12372A] hover:bg-[#0e2b21] active:scale-98 text-xs font-black text-white shadow-md flex items-center justify-center gap-2 transition cursor-pointer"
+                  >
+                    {isRequestingBill ? (
+                      <Loader2 className="w-4 h-4 animate-spin text-[#C9A227]" />
+                    ) : (
+                      <>
+                        <span>Submit Feedback & Complete Bill</span>
+                        <ArrowRight className="w-3.5 h-3.5 text-[#C9A227]" />
+                      </>
+                    )}
+                  </button>
 
-              {/* Skip Feedback button - NOT MANDATORY */}
-              <button
-                type="button"
-                onClick={() => handleRequestCompleteBill()}
-                disabled={isRequestingBill}
-                className="w-full py-2.5 px-3 rounded-xl bg-stone-100 hover:bg-stone-200 active:scale-98 text-xs font-bold text-stone-700 transition flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <span>Skip Feedback & Complete Bill</span>
-              </button>
+                  {/* Skip Feedback button - NOT MANDATORY */}
+                  <button
+                    type="button"
+                    onClick={() => handleRequestCompleteBill()}
+                    disabled={isRequestingBill}
+                    className="w-full py-2.5 px-3 rounded-xl bg-stone-100 hover:bg-stone-200 active:scale-98 text-xs font-bold text-stone-700 transition flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <span>Skip Feedback & Complete Bill</span>
+                  </button>
+                </>
+              )}
 
               <button
                 type="button"

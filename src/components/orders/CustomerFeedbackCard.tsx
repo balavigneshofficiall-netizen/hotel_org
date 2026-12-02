@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState } from "react";
 import { Star, Check, Loader2, X } from "lucide-react";
 
 interface CustomerFeedbackCardProps {
@@ -8,6 +8,8 @@ interface CustomerFeedbackCardProps {
   orderId?: number | string;
   orderNumber?: string;
   tableNumber?: string;
+  alreadySubmitted?: boolean;
+  onSubmitted?: () => void;
 }
 
 const QUICK_TAGS = [
@@ -22,31 +24,38 @@ export default function CustomerFeedbackCard({
   orderId,
   orderNumber,
   tableNumber,
+  alreadySubmitted = false,
+  onSubmitted,
 }: CustomerFeedbackCardProps) {
+  const storageKey = `annapoorna_feedback_done_${orderNumber || orderId || tableNumber || hotelId}`;
+
   const [rating, setRating] = useState<number>(5);
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [comment, setComment] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState(false);
-  const [skipped, setSkipped] = useState(false);
-
-  // Check if previously skipped/submitted for this order
-  const storageKey = `feedback_dismissed_${orderNumber || tableNumber || hotelId}`;
-
-  useEffect(() => {
-    if (typeof window !== "undefined") {
-      const isDismissed = sessionStorage.getItem(storageKey);
-      if (isDismissed) {
-        setSkipped(true);
-      }
+  const [dismissed, setDismissed] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      return Boolean(
+        localStorage.getItem(storageKey) || sessionStorage.getItem(storageKey)
+      );
+    } catch {
+      return false;
     }
-  }, [storageKey]);
+  });
+
+  const persistDone = (status: "skipped" | "submitted") => {
+    if (typeof window === "undefined") return;
+    try {
+      localStorage.setItem(storageKey, status);
+      sessionStorage.setItem(storageKey, status);
+    } catch { }
+  };
 
   const handleSkip = () => {
-    setSkipped(true);
-    if (typeof window !== "undefined") {
-      sessionStorage.setItem(storageKey, "skipped");
-    }
+    setDismissed(true);
+    persistDone("skipped");
   };
 
   const handleToggleTag = (tag: string) => {
@@ -74,13 +83,11 @@ export default function CustomerFeedbackCard({
 
       if (res.ok) {
         setSubmitted(true);
-        if (typeof window !== "undefined") {
-          sessionStorage.setItem(storageKey, "submitted");
-        }
-        // Auto-collapse after 2.5 seconds
+        persistDone("submitted");
+        onSubmitted?.();
         setTimeout(() => {
-          setSkipped(true);
-        }, 2500);
+          setDismissed(true);
+        }, 2000);
       }
     } catch (err) {
       console.error("Feedback submit error:", err);
@@ -89,8 +96,8 @@ export default function CustomerFeedbackCard({
     }
   };
 
-  // If skipped or closed, hide completely
-  if (skipped) return null;
+  // Never show again if already submitted in DB, dismissed, or skipped
+  if (alreadySubmitted || dismissed) return null;
 
   // After successful submission
   if (submitted) {
@@ -106,18 +113,24 @@ export default function CustomerFeedbackCard({
 
   return (
     <div className="w-full p-5 rounded-3xl bg-white border border-[#E5E2D9] shadow-xs text-left space-y-4 animate-in fade-in duration-200 relative">
-      {/* Header & Skip Button */}
-      <div className="flex items-center justify-between">
-        <h3 className="text-base font-black text-[#171717] tracking-tight">
-          Rate Your Experience
-        </h3>
+      {/* Header & Dismiss Icon */}
+      <div className="flex items-center justify-between gap-2">
+        <div>
+          <h3 className="text-base font-black text-[#171717] tracking-tight">
+            Rate Your Experience
+          </h3>
+          <p className="text-[11px] text-[#6B7280] mt-0.5">
+            Takes just a tap · Helps us serve you better
+          </p>
+        </div>
         <button
           type="button"
           onClick={handleSkip}
-          className="text-xs font-bold text-[#6B7280] hover:text-[#171717] px-2.5 py-1 rounded-lg hover:bg-stone-100 transition cursor-pointer flex items-center gap-1"
+          className="w-8 h-8 rounded-full bg-stone-100 hover:bg-stone-200 text-[#6B7280] hover:text-[#171717] flex items-center justify-center transition cursor-pointer shrink-0"
+          aria-label="Skip feedback"
+          title="Dismiss"
         >
-          <span>Skip</span>
-          <X className="w-3.5 h-3.5" />
+          <X className="w-4 h-4" />
         </button>
       </div>
 
@@ -132,11 +145,10 @@ export default function CustomerFeedbackCard({
             aria-label={`${star} star rating`}
           >
             <Star
-              className={`w-7 h-7 sm:w-8 sm:h-8 transition-colors ${
-                star <= rating
-                  ? "fill-[#C9A227] text-[#C9A227]"
-                  : "text-stone-300 hover:text-amber-300"
-              }`}
+              className={`w-7 h-7 sm:w-8 sm:h-8 transition-colors ${star <= rating
+                ? "fill-[#C9A227] text-[#C9A227]"
+                : "text-stone-300 hover:text-amber-300"
+                }`}
             />
           </button>
         ))}
@@ -151,11 +163,10 @@ export default function CustomerFeedbackCard({
               key={tag}
               type="button"
               onClick={() => handleToggleTag(tag)}
-              className={`px-3 py-1.5 rounded-full text-xs font-bold transition cursor-pointer ${
-                isSelected
-                  ? "bg-[#12372A] text-white shadow-2xs"
-                  : "bg-[#FAF9F6] text-[#4B5563] border border-[#E5E2D9] hover:bg-stone-100"
-              }`}
+              className={`px-3 py-1.5 rounded-full text-xs font-bold transition cursor-pointer ${isSelected
+                ? "bg-[#12372A] text-white shadow-2xs"
+                : "bg-[#FAF9F6] text-[#4B5563] border border-[#E5E2D9] hover:bg-stone-100"
+                }`}
             >
               {tag}
             </button>

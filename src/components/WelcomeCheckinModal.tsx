@@ -8,7 +8,6 @@ import {
   CheckCircle2,
   AlertCircle,
   X,
-  Sparkles,
   ArrowRight,
   Lock,
   ShieldAlert,
@@ -26,50 +25,8 @@ interface WelcomeCheckinModalProps {
   onSwitchTable?: () => void;
 }
 
-export default function WelcomeCheckinModal({
-  isOpen,
-  onClose,
-  table,
-  hotel,
-  canDismiss = false,
-  onSuccess,
-  onSwitchTable,
-}: WelcomeCheckinModalProps) {
-  const {
-    customerName,
-    setCustomerName,
-    customerPhone,
-    setCustomerPhone,
-    guestCount,
-    setGuestCount,
-    setTableToken,
-    setTableNumber,
-    setActiveOrderNumber,
-  } = useCart();
-
-  const [name, setName] = useState(customerName || "");
-  const [phone, setPhone] = useState(customerPhone ? customerPhone.replace(/^\+91/, "") : "");
-  const [selectedGuests, setSelectedGuests] = useState<number>(guestCount || 1);
-  const [submitting, setSubmitting] = useState(false);
-  const [errorMessage, setErrorMessage] = useState("");
-  const [orderConflict, setOrderConflict] = useState<{
-    orderNumber: string;
-    tableNumber: string;
-    tableToken: string;
-  } | null>(null);
-
-  const capacity = table?.capacity || 4;
-  const occupied = table?.occupiedSeats || 0;
-  const available = table?.availableSeats !== undefined ? table.availableSeats : Math.max(0, capacity - occupied);
-
-  // Table is LOCKED if status is OCCUPIED / RESERVED or 0 available seats
-  const isLocked = Boolean(
-    table && (
-      table.status === "OCCUPIED" ||
-      table.status === "RESERVED" ||
-      available <= 0
-    )
-  );
+export default function WelcomeCheckinModal(props: WelcomeCheckinModalProps) {
+  const { isOpen } = props;
 
   // STRICT BACKGROUND SCROLL LOCK: Completely prevent background scroll on body & html
   useEffect(() => {
@@ -100,22 +57,69 @@ export default function WelcomeCheckinModal({
     }
   }, [isOpen]);
 
-  // Sync state when modal opens
-  useEffect(() => {
-    if (isOpen) {
-      if (customerName) setName(customerName);
-      if (customerPhone) setPhone(customerPhone.replace(/^\+91/, ""));
-      if (guestCount) {
-        setSelectedGuests(Math.min(guestCount, Math.max(1, available)));
-      } else {
-        setSelectedGuests(Math.min(2, Math.max(1, available)));
-      }
-      setErrorMessage("");
-      setOrderConflict(null);
-    }
-  }, [isOpen, customerName, customerPhone, guestCount, available]);
-
   if (!isOpen) return null;
+
+  return (
+    <WelcomeCheckinModalForm
+      key={props.table?.qrCodeToken || "default"}
+      {...props}
+    />
+  );
+}
+
+function WelcomeCheckinModalForm({
+  onClose,
+  table,
+  hotel,
+  canDismiss = false,
+  onSuccess,
+  onSwitchTable,
+}: WelcomeCheckinModalProps) {
+  const {
+    customerName,
+    setCustomerName,
+    customerPhone,
+    setCustomerPhone,
+    guestCount,
+    setGuestCount,
+    setTableToken,
+    setTableNumber,
+    setActiveOrderNumber,
+    markTableCheckedIn,
+  } = useCart();
+
+  const capacity = table?.capacity || 4;
+  const occupied = table?.occupiedSeats || 0;
+  const available = table?.availableSeats !== undefined ? table.availableSeats : Math.max(0, capacity - occupied);
+
+  const [name, setName] = useState(() => customerName || "");
+  const [phone, setPhone] = useState(() =>
+    customerPhone ? customerPhone.replace(/^\+91/, "") : ""
+  );
+  const [rawSelectedGuests, setSelectedGuests] = useState<number>(() =>
+    guestCount
+      ? Math.min(guestCount, Math.max(1, available))
+      : Math.min(2, Math.max(1, available))
+  );
+  const selectedGuests =
+    available > 0 ? Math.min(rawSelectedGuests, available) : rawSelectedGuests;
+
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMessage, setErrorMessage] = useState("");
+  const [orderConflict, setOrderConflict] = useState<{
+    orderNumber: string;
+    tableNumber: string;
+    tableToken: string;
+  } | null>(null);
+
+  // Table is LOCKED if status is OCCUPIED / RESERVED or 0 available seats
+  const isLocked = Boolean(
+    table && (
+      table.status === "OCCUPIED" ||
+      table.status === "RESERVED" ||
+      available <= 0
+    )
+  );
 
   // ═════════════════════════════════════════════════════════════════
   // 🛑 CONFLICT STATE: Mobile number already has an active order on another table!
@@ -206,6 +210,17 @@ export default function WelcomeCheckinModal({
 
           {/* Action buttons */}
           <div className="pt-2 space-y-2">
+            {onSwitchTable && (
+              <button
+                type="button"
+                onClick={onSwitchTable}
+                className="w-full py-3 rounded-2xl bg-[#12372A] hover:bg-[#0e2b21] active:scale-98 text-white text-xs font-black shadow-md flex items-center justify-center gap-2 transition cursor-pointer"
+              >
+                <span>Choose Another Table</span>
+                <ArrowRight className="w-4 h-4 text-[#C9A227]" />
+              </button>
+            )}
+
             {/* View Menu Button is completely DISABLED / BLOCKED */}
             <button
               type="button"
@@ -288,9 +303,8 @@ export default function WelcomeCheckinModal({
         setTableNumber(table.tableNumber);
         if (table.qrCodeToken) {
           setTableToken(table.qrCodeToken);
+          markTableCheckedIn(table.qrCodeToken);
           try {
-            sessionStorage.setItem(`annapoorna_checkedin_${table.qrCodeToken}`, "true");
-            localStorage.setItem("annapoorna_checked_in_table", table.qrCodeToken);
             localStorage.setItem("annapoorna_cust_name", finalName);
             localStorage.setItem("annapoorna_cust_phone", finalPhone);
             localStorage.setItem("annapoorna_guest_count", String(selectedGuests));
@@ -318,7 +332,7 @@ export default function WelcomeCheckinModal({
     >
       <div
         data-modal-scrollable
-        className="w-full max-w-[390px] bg-white rounded-3xl border border-[#E5E2D9] shadow-2xl overflow-hidden my-auto animate-in zoom-in-95 duration-200"
+        className="w-full max-w-[390px] max-h-[92vh] overflow-y-auto bg-white rounded-3xl border border-[#E5E2D9] shadow-2xl my-auto animate-in zoom-in-95 duration-200"
         onClick={(e) => e.stopPropagation()}
         style={{ touchAction: "auto" }}
       >
@@ -342,9 +356,20 @@ export default function WelcomeCheckinModal({
             </span>
           </div>
 
-          <h2 className="text-2xl font-black tracking-tight text-white">
-            {table?.tableNumber || "Welcome"}
-          </h2>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-2xl font-black tracking-tight text-white">
+              {table?.tableNumber || "Welcome"}
+            </h2>
+            {onSwitchTable && (
+              <button
+                type="button"
+                onClick={onSwitchTable}
+                className="px-2.5 py-1 rounded-full text-[10px] font-extrabold bg-white/15 hover:bg-white/25 text-white border border-white/20 transition cursor-pointer shrink-0"
+              >
+                Switch Table
+              </button>
+            )}
+          </div>
 
           {/* Live Seat Availability Badge */}
           <div className="mt-2.5 flex items-center gap-2">

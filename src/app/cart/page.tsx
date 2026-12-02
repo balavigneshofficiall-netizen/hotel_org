@@ -55,6 +55,7 @@ function CartPageContent() {
     tableNumber,
     guestCount,
     setGuestCount,
+    hasHydrated,
   } = useCart();
 
   const queryHotel = searchParams.get("hotel");
@@ -81,10 +82,10 @@ function CartPageContent() {
     "hotel-annapoorna";
 
   useEffect(() => {
-    if (activeOrderNumber) return; // Do not switch table if user has an active order
-    if (queryTable) setTableToken(queryTable);
-    if (queryHotel) setHotelSlug(queryHotel);
-  }, [queryTable, queryHotel, setTableToken, setHotelSlug, activeOrderNumber]);
+    if (!hasHydrated || activeOrderNumber) return; // Do not switch table if user has an active order
+    if (queryTable && queryTable !== contextTableToken) setTableToken(queryTable);
+    if (queryHotel && queryHotel !== contextHotelSlug) setHotelSlug(queryHotel);
+  }, [hasHydrated, queryTable, queryHotel, contextTableToken, contextHotelSlug, setTableToken, setHotelSlug, activeOrderNumber]);
 
   const [hotel, setHotel] = useState<HotelData | null>(null);
   const [table, setTable] = useState<TableData | null>(null);
@@ -97,30 +98,35 @@ function CartPageContent() {
 
   // Fetch hotel and table info
   useEffect(() => {
+    if (!hasHydrated) return;
+    const controller = new AbortController();
     async function loadHotelAndTable() {
       try {
         const res = await fetch(
-          `/api/menu?hotel=${encodeURIComponent(hotelSlug)}&table=${encodeURIComponent(tableToken)}`
+          `/api/menu?hotel=${encodeURIComponent(hotelSlug)}&table=${encodeURIComponent(tableToken)}`,
+          { signal: controller.signal }
         );
         const data = await res.json();
+        if (controller.signal.aborted) return;
         if (res.ok) {
           setHotel(data.hotel);
           setTable(data.table);
           if (data.table) {
             setTableNumber(data.table.tableNumber);
-            if (data.table.qrCodeToken) {
-              setTableToken(data.table.qrCodeToken);
-            }
           }
         }
       } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
         console.error("Failed to load hotel info:", err);
       } finally {
-        setLoadingHotel(false);
+        if (!controller.signal.aborted) {
+          setLoadingHotel(false);
+        }
       }
     }
     loadHotelAndTable();
-  }, [hotelSlug, tableToken, setTableNumber, setTableToken]);
+    return () => controller.abort();
+  }, [hasHydrated, hotelSlug, tableToken, setTableNumber]);
 
   const [mounted, setMounted] = useState(false);
   useEffect(() => {

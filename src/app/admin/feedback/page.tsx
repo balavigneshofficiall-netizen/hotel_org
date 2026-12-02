@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useCallback } from "react";
 import {
   Star,
   Search,
@@ -10,10 +10,12 @@ import {
   List,
   ChevronLeft,
   ChevronRight,
-  User,
   Phone,
   Sparkles,
-  Check,
+  RefreshCw,
+  ThumbsUp,
+  X,
+  Quote,
 } from "lucide-react";
 
 interface FeedbackItem {
@@ -38,30 +40,66 @@ interface FeedbackStats {
   topTags: Array<{ name: string; count: number }>;
 }
 
+type RatingFilter = "all" | "positive" | "low" | "5" | "4" | "3" | "2" | "1";
+
+function getInitials(name?: string | null): string {
+  if (!name) return "GD";
+  const parts = name.trim().split(/\s+/);
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0] || ""}${parts[parts.length - 1][0] || ""}`.toUpperCase();
+}
+
+function getSentimentMeta(rating: number) {
+  if (rating >= 5) {
+    return {
+      label: "Excellent",
+      badgeClass: "bg-emerald-50 text-emerald-800 border-emerald-200",
+      cardAccent: "border-[#E5E2D9] hover:border-emerald-300",
+    };
+  }
+  if (rating === 4) {
+    return {
+      label: "Great",
+      badgeClass: "bg-teal-50 text-teal-800 border-teal-200",
+      cardAccent: "border-[#E5E2D9] hover:border-teal-300",
+    };
+  }
+  if (rating === 3) {
+    return {
+      label: "Good",
+      badgeClass: "bg-amber-50 text-amber-800 border-amber-200",
+      cardAccent: "border-amber-200/70 hover:border-amber-300",
+    };
+  }
+  return {
+    label: "Needs Follow-up",
+    badgeClass: "bg-rose-50 text-rose-700 border-rose-200",
+    cardAccent: "border-rose-200/80 hover:border-rose-300",
+  };
+}
+
 export default function AdminFeedbackPage() {
   const [feedbacks, setFeedbacks] = useState<FeedbackItem[]>([]);
   const [stats, setStats] = useState<FeedbackStats>({
     total: 0,
-    avgRating: "5.0",
-    positivePercentage: 100,
+    avgRating: "0.0",
+    positivePercentage: 0,
     distribution: { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 },
     topTags: [],
   });
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [ratingFilter, setRatingFilter] = useState<string>("all");
+  const [ratingFilter, setRatingFilter] = useState<RatingFilter>("all");
   const [deletingId, setDeletingId] = useState<number | null>(null);
-
-  // View mode: Grid or Table
   const [viewMode, setViewMode] = useState<"grid" | "table">("grid");
-
-  // Pagination
   const [currentPage, setCurrentPage] = useState<number>(1);
-  const [pageSize, setPageSize] = useState<number>(50);
+  const [pageSize, setPageSize] = useState<number>(12);
 
-  const fetchFeedback = async () => {
+  const fetchFeedback = useCallback(async (isManualRefresh = false) => {
     try {
-      const res = await fetch("/api/feedback");
+      if (isManualRefresh) setRefreshing(true);
+      const res = await fetch(`/api/feedback?_t=${Date.now()}`, { cache: "no-store" });
       const data = await res.json();
       if (res.ok && data.feedbacks) {
         setFeedbacks(data.feedbacks);
@@ -73,15 +111,36 @@ export default function AdminFeedbackPage() {
       console.error("Failed to load feedbacks:", err);
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    fetchFeedback();
+    let active = true;
+    async function loadInitial() {
+      try {
+        const res = await fetch(`/api/feedback?_t=${Date.now()}`, { cache: "no-store" });
+        const data = await res.json();
+        if (active && res.ok && data.feedbacks) {
+          setFeedbacks(data.feedbacks);
+          if (data.stats) {
+            setStats(data.stats);
+          }
+        }
+      } catch (err) {
+        console.error("Failed to load feedbacks:", err);
+      } finally {
+        if (active) setLoading(false);
+      }
+    }
+    void loadInitial();
+    return () => {
+      active = false;
+    };
   }, []);
 
   const handleDelete = async (id: number) => {
-    if (!confirm("Are you sure you want to delete this customer review?")) return;
+    if (!confirm("Delete this guest review permanently?")) return;
     try {
       setDeletingId(id);
       const res = await fetch(`/api/feedback?id=${id}`, {
@@ -89,7 +148,7 @@ export default function AdminFeedbackPage() {
       });
       if (res.ok) {
         setFeedbacks((prev) => prev.filter((f) => f.id !== id));
-        fetchFeedback();
+        await fetchFeedback();
       }
     } catch (err) {
       console.error("Failed to delete feedback:", err);
@@ -98,34 +157,30 @@ export default function AdminFeedbackPage() {
     }
   };
 
-  // Filter feedbacks
+  const handleFilterChange = (nextFilter: RatingFilter) => {
+    setRatingFilter(nextFilter);
+    setCurrentPage(1);
+  };
+
   const filteredFeedbacks = useMemo(() => {
     return feedbacks.filter((f) => {
-      // Star filter
-      if (ratingFilter !== "all") {
-        if (ratingFilter === "low") {
-          if (f.rating > 2) return false;
-        } else if (f.rating !== Number(ratingFilter)) {
-          return false;
-        }
+      if (ratingFilter === "positive") {
+        if (f.rating < 4) return false;
+      } else if (ratingFilter === "low") {
+        if (f.rating > 2) return false;
+      } else if (ratingFilter !== "all") {
+        if (f.rating !== Number(ratingFilter)) return false;
       }
 
-      // Search query filter (Order, Table, Name, Phone, Comment, Tags)
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase().trim();
-        const matchesName = f.customerName?.toLowerCase().includes(q);
-        const matchesPhone = f.customerPhone?.toLowerCase().includes(q);
-        const matchesOrder = f.orderNumber?.toLowerCase().includes(q);
-        const matchesTable = f.tableNumber?.toLowerCase().includes(q);
-        const matchesComment = f.comment?.toLowerCase().includes(q);
-        const matchesTags = f.tags?.toLowerCase().includes(q);
-        return (
-          matchesName ||
-          matchesPhone ||
-          matchesOrder ||
-          matchesTable ||
-          matchesComment ||
-          matchesTags
+        return Boolean(
+          f.customerName?.toLowerCase().includes(q) ||
+            f.customerPhone?.toLowerCase().includes(q) ||
+            f.orderNumber?.toLowerCase().includes(q) ||
+            f.tableNumber?.toLowerCase().includes(q) ||
+            f.comment?.toLowerCase().includes(q) ||
+            f.tags?.toLowerCase().includes(q)
         );
       }
 
@@ -133,200 +188,219 @@ export default function AdminFeedbackPage() {
     });
   }, [feedbacks, ratingFilter, searchQuery]);
 
-  // Reset page when filters change
-  useEffect(() => {
-    setCurrentPage(1);
-  }, [ratingFilter, searchQuery]);
-
-  // Pagination calculation
   const totalPages = Math.ceil(filteredFeedbacks.length / pageSize) || 1;
+  const safePage = Math.min(currentPage, totalPages);
   const paginatedFeedbacks = useMemo(() => {
-    const start = (currentPage - 1) * pageSize;
+    const start = (safePage - 1) * pageSize;
     return filteredFeedbacks.slice(start, start + pageSize);
-  }, [filteredFeedbacks, currentPage, pageSize]);
+  }, [filteredFeedbacks, safePage, pageSize]);
+
+  const lowCount = (stats.distribution[1] || 0) + (stats.distribution[2] || 0);
 
   return (
-    <div className="space-y-6 w-full pb-24">
-      {/* 1. Header */}
-      <div className="border-b border-[#E5E2D9] pb-4">
-        <h1 className="text-2xl sm:text-3xl font-black text-[#171717] tracking-tight">
-          Feedback
-        </h1>
-      </div>
-
-      {/* 2. Topline: Total Reviews (Count only) & Review Breakdown */}
-      <div className="grid grid-cols-1 md:grid-cols-12 gap-3 w-full">
-        {/* Card 1: Total Reviews (Only count, clean & attractive) */}
-        <div className="md:col-span-4 bg-white rounded-2xl p-3 sm:px-4.5 border border-[#E5E2D9] shadow-2xs flex items-center justify-between gap-3">
-          <div>
-            <span className="text-[10px] font-black uppercase tracking-wider text-[#6B7280] block">
-              Total Reviews
-            </span>
-            <div className="flex items-baseline gap-2 mt-0.5">
-              <span className="text-2xl sm:text-3xl font-black text-[#171717] tracking-tight">
-                {stats.total}
-              </span>
-              <span className="text-xs font-semibold text-[#6B7280]">
-                {stats.total === 1 ? "Review" : "Reviews"}
-              </span>
+    <div className="space-y-4 w-full pb-24">
+      {/* 1. Compact Header & Inline Insights Strip */}
+      <div className="bg-white rounded-2xl p-4 border border-[#E5E2D9] shadow-2xs space-y-3.5">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#12372A] to-[#1E4D3C] text-[#E2B755] flex items-center justify-center shadow-xs border border-[#C9A227]/35 shrink-0">
+              <Sparkles className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <h1 className="text-lg sm:text-xl font-black text-[#171717] tracking-tight truncate">
+                Guest Feedback
+              </h1>
+              <p className="text-[11px] text-[#6B7280] truncate">
+                {stats.total} {stats.total === 1 ? "review" : "reviews"} · {stats.positivePercentage}% positive
+              </p>
             </div>
           </div>
-          <div className="w-10 h-10 rounded-xl bg-[#FAF9F6] border border-[#E5E2D9] flex items-center justify-center text-[#12372A] shrink-0">
-            <MessageSquare className="w-5 h-5 text-[#12372A]" />
+
+          <div className="flex items-center gap-2 shrink-0">
+            {/* Compact Emerald-Gold Score Pill */}
+            <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#12372A] text-white border border-[#C9A227]/35 shadow-2xs">
+              <Star className="w-3.5 h-3.5 fill-[#C9A227] text-[#C9A227]" />
+              <span className="text-xs font-black">
+                {stats.total > 0 ? stats.avgRating : "—"}
+              </span>
+              <span className="hidden sm:inline text-[10px] font-semibold text-white/70">
+                / 5.0
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => fetchFeedback(true)}
+              disabled={refreshing}
+              className="w-9 h-9 rounded-xl bg-[#FAF9F6] hover:bg-stone-100 border border-[#E5E2D9] text-[#12372A] flex items-center justify-center transition cursor-pointer"
+              title="Refresh feedback"
+              aria-label="Refresh feedback"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${refreshing ? "animate-spin text-[#C9A227]" : ""}`}
+              />
+            </button>
           </div>
         </div>
 
-        {/* Card 2: Review Breakdown (Compact 5-star interactive filter buttons) */}
-        <div className="md:col-span-8 bg-white rounded-2xl p-3 sm:px-4.5 border border-[#E5E2D9] shadow-2xs flex flex-col justify-between gap-1.5">
-          <div className="flex items-center justify-between text-xs px-0.5">
-            <span className="text-[10px] font-black uppercase tracking-wider text-[#6B7280]">
-              Review Breakdown
-            </span>
-            {ratingFilter !== "all" && (
-              <button
-                type="button"
-                onClick={() => setRatingFilter("all")}
-                className="text-[10px] font-bold text-[#12372A] hover:underline cursor-pointer flex items-center gap-1"
-              >
-                <span>Filtered: {ratingFilter}★</span>
-                <span className="text-rose-500 font-black">✕ Reset</span>
-              </button>
-            )}
-          </div>
-
-          <div className="grid grid-cols-5 gap-1.5">
-            {[5, 4, 3, 2, 1].map((stars) => {
-              const count = stats.distribution[stars] || 0;
-              const pct = stats.total > 0 ? Math.round((count / stats.total) * 100) : 0;
-              const isSelected = ratingFilter === String(stars);
-
+        {/* Top Highlights + Compact Star Filter Strip */}
+        <div className="pt-3 border-t border-[#E5E2D9]/80 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+          {/* Compact Star Filter Chips */}
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5 lg:pb-0">
+            {[
+              { key: "all" as RatingFilter, label: `All (${stats.total})` },
+              { key: "5" as RatingFilter, label: `5★ (${stats.distribution[5] || 0})` },
+              { key: "4" as RatingFilter, label: `4★ (${stats.distribution[4] || 0})` },
+              { key: "3" as RatingFilter, label: `3★ (${stats.distribution[3] || 0})` },
+              { key: "low" as RatingFilter, label: `1–2★ (${lowCount})` },
+            ].map((pill) => {
+              const active = ratingFilter === pill.key;
               return (
                 <button
-                  key={stars}
+                  key={pill.key}
                   type="button"
-                  onClick={() => setRatingFilter(isSelected ? "all" : String(stars))}
-                  title={`Filter by ${stars} stars`}
-                  className={`py-1 px-1 rounded-xl border text-center transition cursor-pointer flex flex-col items-center justify-center ${
-                    isSelected
-                      ? "border-[#12372A] bg-[#12372A] text-white shadow-2xs"
-                      : "border-[#E5E2D9] hover:border-stone-400 bg-[#FAF9F6] hover:bg-stone-100 text-[#171717]"
+                  onClick={() => handleFilterChange(pill.key)}
+                  className={`shrink-0 whitespace-nowrap px-2.5 py-1 rounded-lg text-[11px] font-extrabold transition cursor-pointer border ${
+                    active
+                      ? "bg-[#12372A] text-white border-[#12372A] shadow-2xs"
+                      : "bg-[#FAF9F6] text-stone-700 border-[#E5E2D9] hover:bg-stone-100"
                   }`}
                 >
-                  <div className="flex items-center gap-0.5 text-[11px] font-black">
-                    <span>{stars}</span>
-                    <Star
-                      className={`w-2.5 h-2.5 ${
-                        isSelected ? "fill-[#C9A227] text-[#C9A227]" : "fill-amber-500 text-amber-500"
-                      }`}
-                    />
-                  </div>
-                  <div className="flex items-center gap-1 text-[10px] font-extrabold mt-0.5">
-                    <span>{count}</span>
-                    <span className={`text-[9px] font-normal ${isSelected ? "text-stone-300" : "text-[#6B7280]"}`}>
-                      ({pct}%)
-                    </span>
-                  </div>
+                  {pill.label}
                 </button>
               );
             })}
+
+            {stats.topTags.slice(0, 3).map((tag) => (
+              <span
+                key={tag.name}
+                className="hidden xl:inline-flex shrink-0 items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200/80 text-[10px] font-bold text-[#12372A]"
+              >
+                <ThumbsUp className="w-2.5 h-2.5 text-emerald-600" />
+                <span>{tag.name}</span>
+                <span className="text-emerald-700/70">({tag.count})</span>
+              </span>
+            ))}
           </div>
-        </div>
-      </div>
 
-      {/* 3. Search Bar & View Mode Switcher */}
-      <div className="bg-white p-3 rounded-2xl border border-[#E5E2D9] shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        {/* Search Input */}
-        <div className="relative flex-1">
-          <Search className="w-3.5 h-3.5 text-stone-400 absolute left-3 top-2.5" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search guest name, phone, order number, table or comments..."
-            className="w-full pl-9 pr-3.5 py-1.5 text-xs bg-[#FAF9F6] border border-[#E5E2D9] rounded-xl text-[#171717] focus:outline-none focus:border-[#12372A] focus:bg-white transition"
-          />
-        </div>
-
-        {/* View Mode Toggle + Review Count */}
-        <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
-          <span className="text-xs font-bold text-[#6B7280]">
-            {filteredFeedbacks.length} {filteredFeedbacks.length === 1 ? "review" : "reviews"}
-          </span>
-
-          <div className="flex items-center gap-1 bg-[#FAF9F6] p-1 rounded-xl border border-[#E5E2D9]">
-            <button
-              type="button"
-              onClick={() => setViewMode("grid")}
-              className={`p-1.5 px-2.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
-                viewMode === "grid"
-                  ? "bg-[#12372A] text-white shadow-2xs"
-                  : "text-[#6B7280] hover:text-[#171717]"
-              }`}
-              title="Grid View"
-            >
-              <LayoutGrid className="w-3.5 h-3.5" />
-              <span>Grid</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode("table")}
-              className={`p-1.5 px-2.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
-                viewMode === "table"
-                  ? "bg-[#12372A] text-white shadow-2xs"
-                  : "text-[#6B7280] hover:text-[#171717]"
-              }`}
-              title="Table View"
-            >
-              <List className="w-3.5 h-3.5" />
-              <span>Table</span>
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* 4. Feedback Reviews Content */}
-      <div className="space-y-4">
-
-        {loading ? (
-          <div className="p-12 text-center text-xs text-[#6B7280]">
-            Loading customer feedback...
-          </div>
-        ) : filteredFeedbacks.length === 0 ? (
-          <div className="bg-white rounded-3xl p-12 text-center border border-[#E5E2D9] space-y-3">
-            <div className="w-14 h-14 rounded-2xl bg-stone-100 mx-auto flex items-center justify-center text-2xl text-stone-400">
-              💬
-            </div>
-            <h4 className="text-sm font-black text-[#171717]">No Reviews Found</h4>
-            <p className="text-xs text-[#6B7280] max-w-sm mx-auto">
-              {searchQuery || ratingFilter !== "all"
-                ? "No customer reviews match your active filter criteria."
-                : "Customer feedback will appear here as soon as guests rate their meals."}
-            </p>
-          </div>
-        ) : viewMode === "grid" ? (
-          /* ========================================================================= */
-          /* GRID VIEW */
-          /* ========================================================================= */
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {paginatedFeedbacks.map((fb) => {
-              const formattedDate = new Date(fb.createdAt).toLocaleDateString("en-IN", {
-                day: "numeric",
-                month: "short",
-                year: "numeric",
-                hour: "2-digit",
-                minute: "2-digit",
-              });
-
-              return (
-                <div
-                  key={fb.id}
-                  className="bg-white p-5 rounded-3xl border border-[#E5E2D9] shadow-xs space-y-3.5 flex flex-col justify-between hover:border-[#12372A]/30 transition"
+          {/* Search & Cards/Table Toggle */}
+          <div className="flex items-center gap-2 flex-1 lg:max-w-md">
+            <div className="relative flex-1 min-w-0">
+              <Search className="w-3.5 h-3.5 text-stone-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  setCurrentPage(1);
+                }}
+                placeholder="Search guest, phone, order, table..."
+                className="w-full pl-8 pr-7 py-1.5 text-xs bg-[#FAF9F6] border border-[#E5E2D9] rounded-xl text-[#171717] focus:outline-none focus:border-[#12372A] focus:bg-white transition"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery("");
+                    setCurrentPage(1);
+                  }}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-700 cursor-pointer"
+                  aria-label="Clear search"
                 >
-                  <div className="space-y-3">
-                    {/* Top Row: Stars + Date + Delete */}
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <div className="flex items-center gap-1">
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-0.5 bg-[#FAF9F6] p-0.5 rounded-xl border border-[#E5E2D9] shrink-0">
+              <button
+                type="button"
+                onClick={() => setViewMode("grid")}
+                className={`p-1.5 px-2 rounded-lg text-[11px] font-bold transition flex items-center gap-1 cursor-pointer ${
+                  viewMode === "grid"
+                    ? "bg-[#12372A] text-white shadow-2xs"
+                    : "text-[#6B7280] hover:text-[#171717]"
+                }`}
+                aria-label="Card view"
+              >
+                <LayoutGrid className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Cards</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode("table")}
+                className={`p-1.5 px-2 rounded-lg text-[11px] font-bold transition flex items-center gap-1 cursor-pointer ${
+                  viewMode === "table"
+                    ? "bg-[#12372A] text-white shadow-2xs"
+                    : "text-[#6B7280] hover:text-[#171717]"
+                }`}
+                aria-label="Table view"
+              >
+                <List className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Table</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* 4. Reviews Feed / Table */}
+      {loading ? (
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+          {[1, 2, 3].map((idx) => (
+            <div
+              key={idx}
+              className="h-48 rounded-3xl bg-white border border-[#E5E2D9] animate-pulse p-5"
+            />
+          ))}
+        </div>
+      ) : filteredFeedbacks.length === 0 ? (
+        <div className="bg-white rounded-3xl p-12 text-center border border-[#E5E2D9] space-y-3 shadow-2xs">
+          <div className="w-14 h-14 rounded-2xl bg-[#FAF9F6] border border-[#E5E2D9] mx-auto flex items-center justify-center text-[#C9A227]">
+            <MessageSquare className="w-6 h-6" />
+          </div>
+          <h4 className="text-base font-black text-[#171717]">No Reviews Found</h4>
+          <p className="text-xs text-[#6B7280] max-w-sm mx-auto leading-relaxed">
+            {searchQuery || ratingFilter !== "all"
+              ? "No customer reviews match your current search or rating filter."
+              : "Guest feedback will appear here as soon as diners submit a rating."}
+          </p>
+          {(searchQuery || ratingFilter !== "all") && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery("");
+                handleFilterChange("all");
+              }}
+              className="px-4 py-2 rounded-xl bg-[#12372A] text-white text-xs font-bold hover:bg-[#0e2b21] transition cursor-pointer"
+            >
+              Reset Filters
+            </button>
+          )}
+        </div>
+      ) : viewMode === "grid" ? (
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+          {paginatedFeedbacks.map((fb) => {
+            const sentiment = getSentimentMeta(fb.rating);
+            const formattedDate = new Date(fb.createdAt).toLocaleDateString("en-IN", {
+              day: "numeric",
+              month: "short",
+              year: "numeric",
+              hour: "2-digit",
+              minute: "2-digit",
+            });
+
+            return (
+              <div
+                key={fb.id}
+                className={`bg-white p-5 rounded-3xl border shadow-xs flex flex-col justify-between gap-4 transition hover:shadow-md ${sentiment.cardAccent}`}
+              >
+                <div className="space-y-3.5">
+                  {/* Top Row: Stars, Sentiment Badge, Delete */}
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <div className="flex items-center gap-0.5">
                           {[1, 2, 3, 4, 5].map((star) => (
                             <Star
                               key={star}
@@ -337,267 +411,280 @@ export default function AdminFeedbackPage() {
                               }`}
                             />
                           ))}
-                          <span className="text-xs font-black text-[#171717] ml-1.5">
-                            {fb.rating}.0
-                          </span>
                         </div>
-                        <div className="text-[10px] text-[#6B7280] mt-0.5">
-                          {formattedDate}
-                        </div>
+                        <span className="text-xs font-black text-[#171717]">
+                          {fb.rating}.0
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-black border whitespace-nowrap ${sentiment.badgeClass}`}
+                        >
+                          {sentiment.label}
+                        </span>
                       </div>
-
-                      <button
-                        type="button"
-                        onClick={() => handleDelete(fb.id)}
-                        disabled={deletingId === fb.id}
-                        className="text-stone-300 hover:text-rose-600 p-1.5 rounded-lg hover:bg-rose-50 transition cursor-pointer"
-                        title="Delete review"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-
-                    {/* Customer Info (Name & Phone) */}
-                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 p-2.5 rounded-2xl bg-[#FAF9F6] border border-[#E5E2D9]/80 text-xs">
-                      <div className="flex items-center gap-1.5 font-bold text-[#171717]">
-                        <User className="w-3.5 h-3.5 text-stone-400" />
-                        <span>{fb.customerName || "Guest Diner"}</span>
-                      </div>
-                      <div className="flex items-center gap-1.5 font-mono text-[#6B7280]">
-                        <Phone className="w-3 h-3 text-stone-400" />
-                        <span>{fb.customerPhone || "—"}</span>
+                      <div className="text-[11px] text-[#6B7280] font-medium">
+                        {formattedDate}
                       </div>
                     </div>
 
-                    {/* Customer Comment */}
-                    {fb.comment && (
-                      <div className="p-3 rounded-2xl bg-[#FAF9F6] border border-[#E5E2D9] text-xs text-[#171717] italic leading-relaxed">
-                        &ldquo;{fb.comment}&rdquo;
-                      </div>
-                    )}
-
-                    {/* Tags */}
-                    {fb.tags && (
-                      <div className="flex flex-wrap gap-1.5 pt-0.5">
-                        {fb.tags.split(",").map((t, idx) => (
-                          <span
-                            key={idx}
-                            className="px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] font-bold"
-                          >
-                            ✓ {t.trim()}
-                          </span>
-                        ))}
-                      </div>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleDelete(fb.id)}
+                      disabled={deletingId === fb.id}
+                      className="text-stone-300 hover:text-rose-600 p-1.5 rounded-xl hover:bg-rose-50 transition cursor-pointer shrink-0 disabled:opacity-50"
+                      title="Delete review"
+                      aria-label="Delete review"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
                   </div>
 
-                  {/* Bottom Badges: Table & Order */}
-                  <div className="pt-2.5 border-t border-stone-100 flex items-center gap-2 text-xs">
+                  {/* Guest Card Strip */}
+                  <div className="flex items-center gap-3 p-2.5 rounded-2xl bg-[#FAF9F6] border border-[#E5E2D9]/80">
+                    <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#12372A] to-[#1E4D3C] text-[#E2B755] font-black text-xs flex items-center justify-center shrink-0">
+                      {getInitials(fb.customerName)}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-extrabold text-[#171717] truncate">
+                        {fb.customerName || "Guest Diner"}
+                      </div>
+                      <div className="flex items-center gap-1 text-[11px] font-mono text-[#6B7280] truncate mt-0.5">
+                        <Phone className="w-3 h-3 text-stone-400 shrink-0" />
+                        <span className="truncate">{fb.customerPhone || "—"}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Written Comment */}
+                  {fb.comment && (
+                    <div className="p-3 rounded-2xl bg-[#FAF9F6] border border-[#E5E2D9] flex items-start gap-2">
+                      <Quote className="w-3.5 h-3.5 text-[#C9A227] shrink-0 mt-0.5" />
+                      <p className="text-xs text-[#171717] leading-relaxed italic">
+                        {fb.comment}
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Quick Highlight Tags */}
+                  {fb.tags && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {fb.tags
+                        .split(",")
+                        .map((raw) => raw.trim())
+                        .filter(Boolean)
+                        .map((tag, idx) => (
+                          <span
+                            key={idx}
+                            className="px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200/80 text-[10px] font-bold"
+                          >
+                            ✓ {tag}
+                          </span>
+                        ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Footer: Table & Order Metadata */}
+                <div className="pt-3 border-t border-stone-100 flex items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 min-w-0 flex-wrap">
                     {fb.tableNumber && (
-                      <span className="font-extrabold text-[#12372A] bg-[#12372A]/5 px-2.5 py-0.5 rounded-md text-[11px]">
+                      <span className="font-extrabold text-[#12372A] bg-[#12372A]/8 border border-[#12372A]/15 px-2.5 py-0.5 rounded-lg text-[11px] whitespace-nowrap">
                         {fb.tableNumber}
                       </span>
                     )}
                     {fb.orderNumber && (
-                      <span className="font-mono text-stone-500 text-[11px]">
+                      <span className="font-mono font-bold text-stone-600 bg-stone-100 px-2 py-0.5 rounded-lg text-[11px] whitespace-nowrap">
                         #{fb.orderNumber}
                       </span>
                     )}
                   </div>
                 </div>
-              );
-            })}
-          </div>
-        ) : (
-          /* ========================================================================= */
-          /* TABLE VIEW */
-          /* ========================================================================= */
-          <div className="bg-white rounded-3xl border border-[#E5E2D9] shadow-xs overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-[#FAF9F6] border-b border-[#E5E2D9] text-[#6B7280] font-black uppercase tracking-wider text-[10px]">
-                  <tr>
-                    <th className="py-3.5 px-4">Customer</th>
-                    <th className="py-3.5 px-4">Table / Order</th>
-                    <th className="py-3.5 px-4">Rating</th>
-                    <th className="py-3.5 px-4">Feedback</th>
-                    <th className="py-3.5 px-4">Date</th>
-                    <th className="py-3.5 px-4 text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#E5E2D9]">
-                  {paginatedFeedbacks.map((fb) => {
-                    const formattedDate = new Date(fb.createdAt).toLocaleDateString("en-IN", {
-                      day: "numeric",
-                      month: "short",
-                      year: "numeric",
-                      hour: "2-digit",
-                      minute: "2-digit",
-                    });
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="bg-white rounded-3xl border border-[#E5E2D9] shadow-xs overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-[#FAF9F6] border-b border-[#E5E2D9] text-[#6B7280] font-black uppercase tracking-wider text-[10px]">
+                <tr>
+                  <th className="py-3.5 px-4">Guest</th>
+                  <th className="py-3.5 px-4">Table / Order</th>
+                  <th className="py-3.5 px-4">Rating</th>
+                  <th className="py-3.5 px-4">Highlights &amp; Comment</th>
+                  <th className="py-3.5 px-4">Date</th>
+                  <th className="py-3.5 px-4 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E5E2D9]">
+                {paginatedFeedbacks.map((fb) => {
+                  const sentiment = getSentimentMeta(fb.rating);
+                  const formattedDate = new Date(fb.createdAt).toLocaleDateString("en-IN", {
+                    day: "numeric",
+                    month: "short",
+                    year: "numeric",
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  });
 
-                    return (
-                      <tr key={fb.id} className="hover:bg-[#FAF9F6]/80 transition">
-                        {/* Customer Column */}
-                        <td className="py-3.5 px-4">
-                          <div className="font-bold text-[#171717]">
-                            {fb.customerName || "Guest Diner"}
+                  return (
+                    <tr key={fb.id} className="hover:bg-[#FAF9F6]/80 transition">
+                      <td className="py-3.5 px-4">
+                        <div className="flex items-center gap-2.5">
+                          <div className="w-8 h-8 rounded-xl bg-[#12372A] text-[#E2B755] font-black text-[11px] flex items-center justify-center shrink-0">
+                            {getInitials(fb.customerName)}
                           </div>
-                          <div className="font-mono text-[11px] text-[#6B7280]">
-                            {fb.customerPhone || "—"}
+                          <div>
+                            <div className="font-bold text-[#171717]">
+                              {fb.customerName || "Guest Diner"}
+                            </div>
+                            <div className="font-mono text-[11px] text-[#6B7280]">
+                              {fb.customerPhone || "—"}
+                            </div>
                           </div>
-                        </td>
+                        </div>
+                      </td>
 
-                        {/* Table / Order Column */}
-                        <td className="py-3.5 px-4 whitespace-nowrap">
+                      <td className="py-3.5 px-4 whitespace-nowrap">
+                        <div className="flex items-center gap-1.5">
                           {fb.tableNumber && (
-                            <span className="font-extrabold text-[#12372A] bg-[#12372A]/5 px-2 py-0.5 rounded-md text-[10px] mr-1.5">
+                            <span className="font-extrabold text-[#12372A] bg-[#12372A]/8 px-2 py-0.5 rounded-md text-[10px]">
                               {fb.tableNumber}
                             </span>
                           )}
                           {fb.orderNumber && (
-                            <span className="font-mono text-stone-500 text-[10px]">
+                            <span className="font-mono text-stone-600 text-[10px]">
                               #{fb.orderNumber}
                             </span>
                           )}
-                        </td>
+                        </div>
+                      </td>
 
-                        {/* Rating Column */}
-                        <td className="py-3.5 px-4 whitespace-nowrap">
-                          <div className="flex items-center gap-1 font-bold text-[#171717]">
+                      <td className="py-3.5 px-4 whitespace-nowrap">
+                        <div className="flex items-center gap-1.5">
+                          <span className="inline-flex items-center gap-1 font-black text-[#171717]">
                             <Star className="w-3.5 h-3.5 fill-[#C9A227] text-[#C9A227]" />
-                            <span>{fb.rating}.0</span>
-                          </div>
-                        </td>
+                            {fb.rating}.0
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[9px] font-black border ${sentiment.badgeClass}`}
+                          >
+                            {sentiment.label}
+                          </span>
+                        </div>
+                      </td>
 
-                        {/* Feedback & Tags Column */}
-                        <td className="py-3.5 px-4 max-w-md">
-                          {fb.comment && (
-                            <p className="text-xs text-[#171717] italic line-clamp-2 mb-1">
-                              &ldquo;{fb.comment}&rdquo;
-                            </p>
-                          )}
-                          {fb.tags && (
-                            <div className="flex flex-wrap gap-1">
-                              {fb.tags.split(",").map((t, idx) => (
+                      <td className="py-3.5 px-4 max-w-md">
+                        {fb.comment && (
+                          <p className="text-xs text-[#171717] italic line-clamp-2 mb-1.5">
+                            &ldquo;{fb.comment}&rdquo;
+                          </p>
+                        )}
+                        {fb.tags && (
+                          <div className="flex flex-wrap gap-1">
+                            {fb.tags
+                              .split(",")
+                              .map((raw) => raw.trim())
+                              .filter(Boolean)
+                              .map((t, idx) => (
                                 <span
                                   key={idx}
-                                  className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 text-[9px] font-bold"
+                                  className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200/70 text-[9px] font-bold"
                                 >
-                                  ✓ {t.trim()}
+                                  ✓ {t}
                                 </span>
                               ))}
-                            </div>
-                          )}
-                        </td>
+                          </div>
+                        )}
+                      </td>
 
-                        {/* Date Column */}
-                        <td className="py-3.5 px-4 whitespace-nowrap text-[11px] text-[#6B7280]">
-                          {formattedDate}
-                        </td>
+                      <td className="py-3.5 px-4 whitespace-nowrap text-[11px] text-[#6B7280]">
+                        {formattedDate}
+                      </td>
 
-                        {/* Action Column */}
-                        <td className="py-3.5 px-4 text-right">
-                          <button
-                            type="button"
-                            onClick={() => handleDelete(fb.id)}
-                            disabled={deletingId === fb.id}
-                            className="text-stone-300 hover:text-rose-600 p-1.5 rounded-lg hover:bg-rose-50 transition cursor-pointer"
-                            title="Delete review"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-
-        {/* ========================================================================= */}
-        {/* 5. PAGINATION CONTROLS (Always visible when reviews exist) */}
-        {/* ========================================================================= */}
-        {filteredFeedbacks.length > 0 && (
-          <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-[#E5E2D9] shadow-2xs flex flex-col sm:flex-row items-center justify-between gap-3 text-xs mt-4">
-            {/* Left: Summary & Per-page selector */}
-            <div className="flex flex-wrap items-center gap-3">
-              <span className="text-[#6B7280] font-medium">
-                Showing <strong className="text-[#171717]">{(currentPage - 1) * pageSize + 1}</strong> to{" "}
-                <strong className="text-[#171717]">{Math.min(currentPage * pageSize, filteredFeedbacks.length)}</strong> of{" "}
-                <strong className="text-[#171717]">{filteredFeedbacks.length}</strong> reviews
-              </span>
-
-              {/* Rows per page selector */}
-              <div className="flex items-center gap-1.5 pl-2 sm:border-l border-stone-200">
-                <span className="text-[11px] text-[#6B7280] font-semibold">Per page:</span>
-                {[50, 100, 200, 500].map((size) => (
-                  <button
-                    key={size}
-                    type="button"
-                    onClick={() => {
-                      setPageSize(size);
-                      setCurrentPage(1);
-                    }}
-                    className={`px-2 py-0.5 rounded-md text-[11px] font-bold transition cursor-pointer ${
-                      pageSize === size
-                        ? "bg-[#12372A] text-white shadow-2xs"
-                        : "bg-[#FAF9F6] border border-[#E5E2D9] text-[#6B7280] hover:bg-stone-100 hover:text-[#171717]"
-                    }`}
-                  >
-                    {size}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Right: Previous, Page Numbers, Next */}
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                disabled={currentPage <= 1}
-                className="px-3 py-1.5 rounded-xl border border-[#E5E2D9] bg-white text-stone-700 hover:bg-stone-50 disabled:opacity-40 disabled:cursor-not-allowed font-bold flex items-center gap-1 cursor-pointer transition shadow-2xs text-xs"
-              >
-                <ChevronLeft className="w-3.5 h-3.5" />
-                <span>Prev</span>
-              </button>
-
-              <div className="flex items-center gap-1">
-                {Array.from({ length: totalPages }).map((_, idx) => {
-                  const pageNum = idx + 1;
-                  const isActive = currentPage === pageNum;
-                  return (
-                    <button
-                      key={pageNum}
-                      type="button"
-                      onClick={() => setCurrentPage(pageNum)}
-                      className={`w-8 h-8 rounded-xl font-black text-xs transition cursor-pointer flex items-center justify-center ${
-                        isActive
-                          ? "bg-[#12372A] text-white shadow-xs"
-                          : "bg-white border border-[#E5E2D9] text-stone-700 hover:bg-stone-50"
-                      }`}
-                    >
-                      {pageNum}
-                    </button>
+                      <td className="py-3.5 px-4 text-right">
+                        <button
+                          type="button"
+                          onClick={() => handleDelete(fb.id)}
+                          disabled={deletingId === fb.id}
+                          className="text-stone-300 hover:text-rose-600 p-1.5 rounded-lg hover:bg-rose-50 transition cursor-pointer disabled:opacity-50"
+                          title="Delete review"
+                          aria-label="Delete review"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </td>
+                    </tr>
                   );
                 })}
-              </div>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
-              <button
-                type="button"
-                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                disabled={currentPage >= totalPages}
-                className="px-3 py-1.5 rounded-xl border border-[#E5E2D9] bg-white text-stone-700 hover:bg-stone-50 disabled:opacity-40 disabled:cursor-not-allowed font-bold flex items-center gap-1 cursor-pointer transition shadow-2xs text-xs"
-              >
-                <span>Next</span>
-                <ChevronRight className="w-3.5 h-3.5" />
-              </button>
+      {/* 5. Pagination Controls */}
+      {filteredFeedbacks.length > 0 && (
+        <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-[#E5E2D9] shadow-2xs flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
+          <div className="flex flex-wrap items-center justify-center sm:justify-start gap-3">
+            <span className="text-[#6B7280] font-medium">
+              Showing{" "}
+              <strong className="text-[#171717]">{(safePage - 1) * pageSize + 1}</strong> to{" "}
+              <strong className="text-[#171717]">
+                {Math.min(safePage * pageSize, filteredFeedbacks.length)}
+              </strong>{" "}
+              of <strong className="text-[#171717]">{filteredFeedbacks.length}</strong>
+            </span>
+
+            <div className="flex items-center gap-1.5 sm:pl-3 sm:border-l border-stone-200">
+              <span className="text-[11px] text-[#6B7280] font-semibold">Show:</span>
+              {[12, 24, 50, 100].map((size) => (
+                <button
+                  key={size}
+                  type="button"
+                  onClick={() => {
+                    setPageSize(size);
+                    setCurrentPage(1);
+                  }}
+                  className={`px-2 py-0.5 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                    pageSize === size
+                      ? "bg-[#12372A] text-white shadow-2xs"
+                      : "bg-[#FAF9F6] border border-[#E5E2D9] text-[#6B7280] hover:bg-stone-100 hover:text-[#171717]"
+                  }`}
+                >
+                  {size}
+                </button>
+              ))}
             </div>
           </div>
-        )}
-      </div>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+              disabled={safePage <= 1}
+              className="px-3 py-1.5 rounded-xl border border-[#E5E2D9] bg-white text-stone-700 hover:bg-stone-50 disabled:opacity-40 disabled:cursor-not-allowed font-bold flex items-center gap-1 cursor-pointer transition shadow-2xs text-xs"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+              <span>Prev</span>
+            </button>
+
+            <span className="px-3 py-1.5 rounded-xl bg-[#FAF9F6] border border-[#E5E2D9] text-xs font-extrabold text-[#12372A]">
+              {safePage} / {totalPages}
+            </span>
+
+            <button
+              type="button"
+              onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+              disabled={safePage >= totalPages}
+              className="px-3 py-1.5 rounded-xl border border-[#E5E2D9] bg-white text-stone-700 hover:bg-stone-50 disabled:opacity-40 disabled:cursor-not-allowed font-bold flex items-center gap-1 cursor-pointer transition shadow-2xs text-xs"
+            >
+              <span>Next</span>
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

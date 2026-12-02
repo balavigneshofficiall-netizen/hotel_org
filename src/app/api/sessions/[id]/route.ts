@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { OrderStatus, PaymentStatus, PaymentMethod } from "@prisma/client";
 import { notifyOrderStatusChange } from "@/lib/events";
+import { syncTableStatus } from "@/lib/tableOccupancy";
 
 export async function GET(
   request: NextRequest,
@@ -65,10 +66,22 @@ export async function GET(
         orderId: { in: session.orders.map((o) => o.id) },
       },
       include: { payments: true },
+      orderBy: { id: "desc" },
     });
 
+    const hasLiveOrders = validOrders.some(
+      (o) => o.status !== OrderStatus.COMPLETED
+    );
+
+    const effectiveBill = hasLiveOrders && sessionBill?.paymentStatus === PaymentStatus.PAID
+      ? null
+      : sessionBill;
+    const effectiveSession = hasLiveOrders
+      ? { ...session, isActive: true, closedAt: null }
+      : session;
+
     return NextResponse.json({
-      session,
+      session: effectiveSession,
       combined: {
         subtotal: combinedSubtotal,
         taxAmount: combinedTaxAmount,
@@ -77,7 +90,7 @@ export async function GET(
         orderCount: validOrders.length,
       },
       allItems,
-      bill: sessionBill,
+      bill: effectiveBill,
     });
   } catch (error) {
     console.error("API GET /api/sessions/[id] error:", error);
@@ -294,6 +307,10 @@ export async function PATCH(
           hotel: true,
         },
       });
+
+      if (session.tableId) {
+        await syncTableStatus(prisma, session.tableId);
+      }
 
       return NextResponse.json({
         success: true,

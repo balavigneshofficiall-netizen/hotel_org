@@ -130,12 +130,18 @@ export default function RestaurantHeader({
           {/* Right: Table Badge & Desktop Cart */}
           <div className="flex items-center gap-2 shrink-0">
             {/* Table Badge with luxury gradient */}
-            <div
-              className={`shrink-0 flex items-center gap-1.5 px-3 py-1.5 sm:px-3.5 sm:py-2 rounded-xl border shadow-xs whitespace-nowrap ${
+            <button
+              type="button"
+              onClick={onOpenCheckin}
+              disabled={!onOpenCheckin}
+              className={`shrink-0 flex items-center gap-1.5 px-3 py-1.5 sm:px-3.5 sm:py-2 rounded-xl border shadow-xs whitespace-nowrap transition ${
+                onOpenCheckin ? "cursor-pointer hover:brightness-110 active:scale-95" : "cursor-default"
+              } ${
                 activeOrderNumber
                   ? "bg-amber-950 text-amber-200 border-amber-500/50"
                   : "bg-gradient-to-r from-[#0E2B20] via-[#12372A] to-[#0A2118] text-white border-[#C9A227]/40"
               }`}
+              title={activeOrderNumber ? "View active table lock" : "Switch or choose table"}
             >
               {activeOrderNumber ? (
                 <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
@@ -145,7 +151,7 @@ export default function RestaurantHeader({
               <span className="font-black text-[11px] sm:text-xs tracking-wider uppercase text-[#E2B755]">
                 {tableLabel}{guestCount > 0 ? ` · ${guestCount}👥` : ""}
               </span>
-            </div>
+            </button>
 
             {/* Desktop Cart Button */}
             <Link

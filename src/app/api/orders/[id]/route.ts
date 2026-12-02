@@ -3,6 +3,7 @@ import { prisma } from "@/lib/prisma";
 import { OrderStatus, PaymentStatus } from "@prisma/client";
 import { notifyOrderStatusChange } from "@/lib/events";
 import { sendWebPush } from "@/lib/webpush";
+import { syncTableStatus } from "@/lib/tableOccupancy";
 
 export async function GET(
   request: NextRequest,
@@ -102,7 +103,27 @@ export async function GET(
       };
     }
 
-    return NextResponse.json({ order, sessionData });
+    const sessionOrderIds = order.session?.orders.map((o) => o.id) || [];
+    const sessionOrderNumbers = order.session?.orders.map((o) => o.orderNumber) || [];
+
+    const existingFeedback = await prisma.feedback.findFirst({
+      where: {
+        hotelId: order.hotelId,
+        OR: [
+          { orderId: order.id },
+          { orderNumber: order.orderNumber },
+          ...(sessionOrderIds.length > 0 ? [{ orderId: { in: sessionOrderIds } }] : []),
+          ...(sessionOrderNumbers.length > 0 ? [{ orderNumber: { in: sessionOrderNumbers } }] : []),
+        ],
+      },
+      select: { id: true },
+    });
+
+    return NextResponse.json({
+      order,
+      sessionData,
+      hasSubmittedFeedback: Boolean(existingFeedback),
+    });
   } catch (error) {
     console.error("API GET /api/orders/[id] error:", error);
     return NextResponse.json(
@@ -247,11 +268,15 @@ export async function PATCH(
     }
 
     // Broadcast SSE update
+    if ((status === OrderStatus.COMPLETED || status === OrderStatus.CANCELLED) && updatedOrder.tableId) {
+      await syncTableStatus(prisma, updatedOrder.tableId);
+    }
+
     notifyOrderStatusChange({
       orderId: updatedOrder.id,
       orderNumber: updatedOrder.orderNumber,
       hotelId: updatedOrder.hotelId,
-      tableNumber: updatedOrder.table.tableNumber,
+      tableNumber: updatedOrder.table?.tableNumber || "Table",
       status,
       timestamp: new Date().toISOString(),
       note: note || undefined,
@@ -283,7 +308,7 @@ export async function PATCH(
         },
         READY: {
           title: "Order Ready! 🍽️",
-          body: `Your order #${updatedOrder.orderNumber} is ready to be served at ${updatedOrder.table.tableNumber}.`,
+          body: `Your order #${updatedOrder.orderNumber} is ready to be served at ${updatedOrder.table?.tableNumber || "your table"}.`,
         },
         SERVED: {
           title: "Dishes Served ✨",

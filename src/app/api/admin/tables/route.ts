@@ -1,7 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { TableStatus } from "@prisma/client";
+import { OrderStatus, TableStatus } from "@prisma/client";
 import os from "os";
+import {
+  computeTableOccupancy,
+  LIVE_TABLE_ORDER_STATUSES,
+  syncTableStatus,
+} from "@/lib/tableOccupancy";
 
 export const dynamic = "force-dynamic";
 
@@ -38,36 +43,49 @@ export async function GET(request: NextRequest) {
       include: {
         orders: {
           where: {
-            status: { in: ["PENDING", "ACCEPTED", "PREPARING", "READY", "SERVED"] },
+            status: { in: LIVE_TABLE_ORDER_STATUSES },
           },
           orderBy: { createdAt: "desc" },
           include: {
             items: true,
+            session: { select: { guestCount: true } },
           },
         },
       },
       orderBy: { tableNumber: "asc" },
     });
 
+    const staleStatusUpdates: Array<Promise<unknown>> = [];
+
     const enrichedTables = tables.map((tbl) => {
       const activeOrders = tbl.orders || [];
-      const occupiedSeats = activeOrders.reduce((sum, o) => sum + (o.guestCount || 1), 0);
-      const cap = tbl.capacity || 4;
-      const availableSeats = Math.max(0, cap - occupiedSeats);
-      const isOccupied = availableSeats === 0 || tbl.status === "OCCUPIED";
+      const metrics = computeTableOccupancy(tbl.capacity, tbl.status, activeOrders);
+
+      // Self-heal persisted TableStatus if an old order/bug left it out of sync
+      if (tbl.status !== metrics.effectiveStatus) {
+        staleStatusUpdates.push(
+          prisma.hotelTable.update({
+            where: { id: tbl.id },
+            data: { status: metrics.effectiveStatus },
+          })
+        );
+      }
 
       const primaryOrder = activeOrders[0] || null;
 
       return {
         id: tbl.id,
         tableNumber: tbl.tableNumber,
-        capacity: cap,
-        occupiedSeats,
-        availableSeats,
+        capacity: metrics.capacity,
+        occupiedSeats: metrics.occupiedSeats,
+        availableSeats: metrics.availableSeats,
+        isFull: metrics.isFull,
+        isShared: metrics.isShared,
+        isReserved: metrics.isReserved,
         activeOrdersCount: activeOrders.length,
         floor: tbl.floor || "Main Dining",
         qrCodeToken: tbl.qrCodeToken,
-        status: isOccupied ? "OCCUPIED" : tbl.status,
+        status: metrics.effectiveStatus,
         activeOrder: primaryOrder
           ? {
               id: primaryOrder.id,
@@ -96,6 +114,10 @@ export async function GET(request: NextRequest) {
         })),
       };
     });
+
+    if (staleStatusUpdates.length > 0) {
+      await Promise.allSettled(staleStatusUpdates);
+    }
 
     const localIp = getLocalIpAddress();
     const port = process.env.PORT || "3000";
@@ -127,33 +149,179 @@ export async function PATCH(request: NextRequest) {
     }
 
     const numTableId = Number(tableId);
+    if (isNaN(numTableId)) {
+      return NextResponse.json({ error: "Invalid tableId" }, { status: 400 });
+    }
 
     if (capacity !== undefined || body.tableNumber !== undefined || body.floor !== undefined) {
-      const updateData: any = {};
-      if (capacity !== undefined) updateData.capacity = Math.max(1, Number(capacity));
-      if (body.tableNumber) updateData.tableNumber = String(body.tableNumber).trim();
-      if (body.floor !== undefined) updateData.floor = String(body.floor).trim();
+      const result = await prisma.$transaction(async (tx) => {
+        const existing = await tx.hotelTable.findUnique({
+          where: { id: numTableId },
+          include: {
+            orders: {
+              where: { status: { in: LIVE_TABLE_ORDER_STATUSES } },
+              select: {
+                id: true,
+                sessionId: true,
+                guestCount: true,
+                session: { select: { guestCount: true } },
+              },
+            },
+          },
+        });
 
-      const updated = await prisma.hotelTable.update({
-        where: { id: numTableId },
-        data: updateData,
+        if (!existing) {
+          return { error: "Table not found", status: 404 as const };
+        }
+
+        const updateData: { capacity?: number; tableNumber?: string; floor?: string } = {};
+        if (capacity !== undefined) {
+          const nextCapacity = Math.max(1, parseInt(String(capacity), 10) || 1);
+          const currentMetrics = computeTableOccupancy(
+            existing.capacity,
+            existing.status,
+            existing.orders
+          );
+          if (nextCapacity < currentMetrics.occupiedSeats) {
+            return {
+              error: `Cannot reduce capacity to ${nextCapacity} while ${currentMetrics.occupiedSeats} seat(s) are occupied. Reset the table or complete active orders first.`,
+              status: 400 as const,
+            };
+          }
+          updateData.capacity = nextCapacity;
+        }
+        if (body.tableNumber) updateData.tableNumber = String(body.tableNumber).trim();
+        if (body.floor !== undefined) updateData.floor = String(body.floor).trim();
+
+        const updated = await tx.hotelTable.update({
+          where: { id: numTableId },
+          data: updateData,
+        });
+
+        const synced = await syncTableStatus(tx, numTableId);
+        return {
+          table: { ...updated, status: synced?.effectiveStatus ?? updated.status },
+          status: 200 as const,
+        };
       });
-      return NextResponse.json({ table: updated, success: true });
+
+      if ("error" in result) {
+        return NextResponse.json({ error: result.error }, { status: result.status });
+      }
+      return NextResponse.json({ table: result.table, success: true });
     }
 
     if (action === "RESET_TABLE") {
-      // Mark table available
-      const updated = await prisma.hotelTable.update({
-        where: { id: numTableId },
-        data: { status: TableStatus.AVAILABLE },
+      const resetResult = await prisma.$transaction(async (tx) => {
+        const table = await tx.hotelTable.findUnique({
+          where: { id: numTableId },
+          select: { id: true, hotelId: true, tableNumber: true },
+        });
+
+        if (!table) {
+          return null;
+        }
+
+        const activeOrders = await tx.order.findMany({
+          where: {
+            tableId: numTableId,
+            status: { in: LIVE_TABLE_ORDER_STATUSES },
+          },
+          include: { bill: true },
+        });
+
+        const clearedOrders: Array<{
+          id: number;
+          orderNumber: string;
+          hotelId: number;
+          status: OrderStatus;
+        }> = [];
+
+        for (const ord of activeOrders) {
+          const isPaid = ord.bill?.paymentStatus === "PAID";
+          const nextOrderStatus = isPaid ? OrderStatus.COMPLETED : OrderStatus.CANCELLED;
+
+          await tx.order.update({
+            where: { id: ord.id },
+            data: {
+              status: nextOrderStatus,
+              statusHistory: {
+                create: {
+                  status: nextOrderStatus,
+                  note: isPaid
+                    ? "Completed via table reset by admin"
+                    : "Cleared via table reset by admin",
+                },
+              },
+            },
+          });
+
+          if (!isPaid) {
+            await tx.orderItem.updateMany({
+              where: { orderId: ord.id },
+              data: { isCancelled: true },
+            });
+          }
+
+          clearedOrders.push({
+            id: ord.id,
+            orderNumber: ord.orderNumber,
+            hotelId: ord.hotelId,
+            status: nextOrderStatus,
+          });
+        }
+
+        // Close any active sessions tied to this table
+        await tx.session.updateMany({
+          where: { tableId: numTableId, isActive: true },
+          data: { isActive: false, closedAt: new Date() },
+        });
+
+        const updated = await tx.hotelTable.update({
+          where: { id: numTableId },
+          data: { status: TableStatus.AVAILABLE },
+        });
+
+        return { table, updated, clearedOrders };
       });
-      return NextResponse.json({ table: updated, success: true });
+
+      if (!resetResult) {
+        return NextResponse.json({ error: "Table not found" }, { status: 404 });
+      }
+
+      if (resetResult.clearedOrders.length > 0) {
+        const { notifyOrderStatusChange } = await import("@/lib/events");
+        for (const ord of resetResult.clearedOrders) {
+          notifyOrderStatusChange({
+            orderId: ord.id,
+            orderNumber: ord.orderNumber,
+            hotelId: ord.hotelId,
+            tableNumber: resetResult.table.tableNumber,
+            status: ord.status,
+            timestamp: new Date().toISOString(),
+            note: `${resetResult.table.tableNumber} reset to Available by admin.`,
+          });
+        }
+      }
+
+      return NextResponse.json({
+        table: resetResult.updated,
+        clearedOrdersCount: resetResult.clearedOrders.length,
+        success: true,
+      });
     }
 
     if (status) {
-      const updated = await prisma.hotelTable.update({
-        where: { id: numTableId },
-        data: { status: status as TableStatus },
+      if (!Object.values(TableStatus).includes(status as TableStatus)) {
+        return NextResponse.json({ error: "Invalid table status" }, { status: 400 });
+      }
+      const updated = await prisma.$transaction(async (tx) => {
+        await tx.hotelTable.update({
+          where: { id: numTableId },
+          data: { status: status as TableStatus },
+        });
+        const synced = await syncTableStatus(tx, numTableId);
+        return { id: numTableId, status: synced?.effectiveStatus ?? status };
       });
       return NextResponse.json({ table: updated, success: true });
     }

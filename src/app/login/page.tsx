@@ -488,13 +488,27 @@ export default function CustomerLoginPage() {
                           </Link>
                         )}
 
-                        <Link
-                          href={`/bill/${primaryId}`}
-                          className="flex-1 py-2.5 px-3.5 rounded-xl bg-[#12372A] hover:bg-[#0e2b21] text-xs font-bold text-white text-center flex items-center justify-center gap-1.5 transition shadow-2xs"
-                        >
-                          <Receipt className="w-3.5 h-3.5 text-[#C9A227]" />
-                          <span>View & Download Bill</span>
-                        </Link>
+                        {isCompleted || session.billRequested ? (
+                          <Link
+                            href={`/bill/${primaryId}`}
+                            className="flex-1 py-2.5 px-3.5 rounded-xl bg-[#12372A] hover:bg-[#0e2b21] text-xs font-bold text-white text-center flex items-center justify-center gap-1.5 transition shadow-2xs"
+                          >
+                            <Receipt className="w-3.5 h-3.5 text-[#C9A227]" />
+                            <span>View & Download Bill</span>
+                          </Link>
+                        ) : (
+                          <Link
+                            href={
+                              session.tableToken
+                                ? `/menu?hotel=${encodeURIComponent(session.hotelSlug || "hotel-annapoorna")}&table=${encodeURIComponent(session.tableToken)}`
+                                : "/menu"
+                            }
+                            className="flex-1 py-2.5 px-3.5 rounded-xl bg-[#12372A] hover:bg-[#0e2b21] text-xs font-bold text-white text-center flex items-center justify-center gap-1.5 transition shadow-2xs"
+                          >
+                            <Utensils className="w-3.5 h-3.5 text-[#C9A227]" />
+                            <span>One More Order</span>
+                          </Link>
+                        )}
                       </div>
                     </div>
                   );

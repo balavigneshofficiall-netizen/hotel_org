@@ -40,7 +40,7 @@ export default function TableSelectorModal({
   onSelectTable,
 }: TableSelectorModalProps) {
   const router = useRouter();
-  const { guestCount, setGuestCount } = useCart();
+  const { guestCount, setGuestCount, customerName, customerPhone, markTableCheckedIn } = useCart();
   const [mounted, setMounted] = useState(false);
   const [tab, setTab] = useState<"tables" | "scan">("tables");
   const [tables, setTables] = useState<TableInfo[]>([]);
@@ -78,6 +78,11 @@ export default function TableSelectorModal({
 
   // Initiate guest count picker for a chosen table
   const initiateTableChoice = useCallback((tbl: TableInfo) => {
+    const isReserved = tbl.status === "RESERVED" && (tbl.occupiedSeats || 0) === 0;
+    if (isReserved) {
+      setScanError(`${tbl.tableNumber} is currently reserved. Please select another table.`);
+      return;
+    }
     const avail = tbl.availableSeats !== undefined ? tbl.availableSeats : (tbl.capacity || 4);
     if (avail <= 0) {
       setScanError(`${tbl.tableNumber} is completely full (${tbl.capacity || 4}/${tbl.capacity || 4} seats occupied). Please select another table.`);
@@ -240,6 +245,9 @@ export default function TableSelectorModal({
   const handleConfirmGuestsAndTable = () => {
     if (!selectedTableForGuests) return;
     setGuestCount(chosenGuests);
+    if (customerName && customerPhone && typeof window !== "undefined") {
+      markTableCheckedIn(selectedTableForGuests.qrCodeToken);
+    }
     onSelectTable?.(selectedTableForGuests.qrCodeToken, selectedTableForGuests.tableNumber);
     handleClose();
     router.push(`/menu?hotel=${encodeURIComponent(hotelSlug)}&table=${encodeURIComponent(selectedTableForGuests.qrCodeToken)}`);
@@ -428,49 +436,57 @@ export default function TableSelectorModal({
                 loadingTables ? (
                   <div style={{ padding:"32px 0",textAlign:"center",fontSize:12,color:"#9ca3af" }}>Loading tables...</div>
                 ) : (
-                  <div style={{ display:"grid",gridTemplateColumns:"repeat(3, 1fr)",gap:8 }}>
-                    {tables.map(tbl => {
-                      const cur = tbl.qrCodeToken === currentTableToken;
-                      const short = tbl.tableNumber.replace(/^Table\s*/i,"").trim() || tbl.tableNumber;
-                      const cap = tbl.capacity || 4;
-                      const avail = tbl.availableSeats !== undefined ? tbl.availableSeats : cap;
-                      const isFull = avail <= 0;
+                  <div>
+                    {scanError && (
+                      <div style={{ marginBottom:10,fontSize:11,color:"#b91c1c",backgroundColor:"#fef2f2",padding:"8px 10px",borderRadius:10,border:"1px solid #fecaca",textAlign:"center",fontWeight:700 }}>
+                        {scanError}
+                      </div>
+                    )}
+                    <div style={{ display:"grid",gridTemplateColumns:"repeat(3, 1fr)",gap:8 }}>
+                      {tables.map(tbl => {
+                        const cur = tbl.qrCodeToken === currentTableToken;
+                        const short = tbl.tableNumber.replace(/^Table\s*/i,"").trim() || tbl.tableNumber;
+                        const cap = tbl.capacity || 4;
+                        const avail = tbl.availableSeats !== undefined ? tbl.availableSeats : cap;
+                        const isReserved = tbl.status === "RESERVED" && (tbl.occupiedSeats || 0) === 0;
+                        const isFull = avail <= 0 || isReserved;
 
-                      return (
-                        <button
-                          key={tbl.id}
-                          type="button"
-                          onClick={() => initiateTableChoice(tbl)}
-                          style={{
-                            position:"relative",
-                            padding:"12px 6px 10px",
-                            borderRadius:14,
-                            textAlign:"center",
-                            cursor:isFull ? "not-allowed" : "pointer",
-                            transition:"all 0.15s",
-                            border:cur ? "2px solid #12372A" : isFull ? "1px solid #fee2e2" : "1px solid #E5E2D9",
-                            backgroundColor:cur ? "#12372A" : isFull ? "#fef2f2" : "#FAF9F6",
-                            color:cur ? "white" : isFull ? "#991b1b" : "#171717",
-                            opacity:isFull ? 0.75 : 1,
-                          }}
-                        >
-                          <Utensils style={{ width:14,height:14,margin:"0 auto 4px",color:cur ? "#C9A227" : isFull ? "#ef4444" : "#9ca3af" }} />
-                          <div style={{ fontSize:13,fontWeight:900 }}>{short}</div>
+                        return (
+                          <button
+                            key={tbl.id}
+                            type="button"
+                            onClick={() => initiateTableChoice(tbl)}
+                            style={{
+                              position:"relative",
+                              padding:"12px 6px 10px",
+                              borderRadius:14,
+                              textAlign:"center",
+                              cursor:isFull ? "not-allowed" : "pointer",
+                              transition:"all 0.15s",
+                              border:cur ? "2px solid #12372A" : isFull ? "1px solid #fee2e2" : "1px solid #E5E2D9",
+                              backgroundColor:cur ? "#12372A" : isFull ? "#fef2f2" : "#FAF9F6",
+                              color:cur ? "white" : isFull ? "#991b1b" : "#171717",
+                              opacity:isFull ? 0.75 : 1,
+                            }}
+                          >
+                            <Utensils style={{ width:14,height:14,margin:"0 auto 4px",color:cur ? "#C9A227" : isFull ? "#ef4444" : "#9ca3af" }} />
+                            <div style={{ fontSize:13,fontWeight:900 }}>{short}</div>
 
-                          {/* Seat Availability Badge */}
-                          <div style={{
-                            fontSize:9,
-                            fontWeight:800,
-                            marginTop:3,
-                            color:cur ? "#a7f3d0" : isFull ? "#dc2626" : avail <= 2 ? "#d97706" : "#059669",
-                          }}>
-                            {isFull ? "FULL" : `${avail}/${cap} free`}
-                          </div>
+                            {/* Seat Availability Badge */}
+                            <div style={{
+                              fontSize:9,
+                              fontWeight:800,
+                              marginTop:3,
+                              color:cur ? "#a7f3d0" : isFull ? "#dc2626" : avail <= 2 ? "#d97706" : "#059669",
+                            }}>
+                              {isReserved ? "RESERVED" : isFull ? "FULL" : `${avail}/${cap} free`}
+                            </div>
 
-                          {cur && <CheckCircle2 style={{ position:"absolute",top:4,right:4,width:13,height:13,color:"#34d399" }} />}
-                        </button>
-                      );
-                    })}
+                            {cur && <CheckCircle2 style={{ position:"absolute",top:4,right:4,width:13,height:13,color:"#34d399" }} />}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
                 )
               ) : (

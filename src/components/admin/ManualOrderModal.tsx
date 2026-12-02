@@ -42,15 +42,47 @@ interface Category {
   products: Product[];
 }
 
+interface TableActiveOrder {
+  id: number;
+  sessionId?: number | null;
+  guestCount?: number | null;
+  customerName?: string;
+  totalAmount?: number;
+}
+
 interface TableItem {
   id: number;
   tableNumber: string;
   capacity: number;
+  occupiedSeats?: number;
+  availableSeats?: number;
+  isFull?: boolean;
+  isShared?: boolean;
+  isReserved?: boolean;
   floor?: string;
   status: "AVAILABLE" | "OCCUPIED" | "RESERVED";
   activeOrdersCount?: number;
-  activeOrder?: any;
-  activeOrders?: any[];
+  activeOrder?: TableActiveOrder | null;
+  activeOrders?: TableActiveOrder[];
+}
+
+function getSessionPartySeats(table: TableItem, sessionId: number | null): number {
+  const orders = table.activeOrders || [];
+  const matching = sessionId ? orders.filter((o) => o.sessionId === sessionId) : orders;
+  return Math.max(1, ...matching.map((o) => o.guestCount || 1));
+}
+
+function getTableSeatInfo(table?: TableItem | null) {
+  const cap = Math.max(1, table?.capacity || 4);
+  const occupied = Math.max(0, table?.occupiedSeats || 0);
+  const avail =
+    table?.availableSeats !== undefined
+      ? Math.max(0, table.availableSeats)
+      : Math.max(0, cap - occupied);
+  const isReserved = table?.isReserved ?? (table?.status === "RESERVED" && occupied === 0);
+  const isFull = table?.isFull ?? (!isReserved && avail <= 0);
+  const isShared = table?.isShared ?? (!isReserved && occupied > 0 && avail > 0);
+  return { cap, occupied, avail, isReserved, isFull, isShared };
 }
 
 interface CartItem {
@@ -164,6 +196,8 @@ export default function ManualOrderModal({
       try {
         setLoadingData(true);
         setErrorMsg(null);
+        setSuccessToast(null);
+        setPromptTable(null);
         const [tablesRes, menuRes] = await Promise.all([
           fetch("/api/admin/tables"),
           fetch("/api/menu"),
@@ -178,14 +212,35 @@ export default function ManualOrderModal({
           const fetchedTables: TableItem[] = tablesJson.tables || [];
           setTables(fetchedTables);
 
-          // If initialTableId provided, jump directly to menu with that table
+          // If initialTableId provided, check existing active orders and capacity before jumping to menu
           if (initialTableId) {
-            setSelectedTableId(initialTableId);
-            setOrderSource("DINE_IN");
-            setStep("SELECT_MENU");
             const foundTable = fetchedTables.find((t) => t.id === initialTableId);
             if (foundTable) {
-              setGuestCount(Math.min(foundTable.capacity || 2, 2));
+              const info = getTableSeatInfo(foundTable);
+              const hasActive = (foundTable.activeOrdersCount || 0) > 0;
+              if (info.isReserved) {
+                setStep("CHOOSE_TABLE");
+                setSelectedTableId(null);
+                setErrorMsg(`${foundTable.tableNumber} is reserved. Reset it or choose another table.`);
+              } else if (hasActive) {
+                setStep("CHOOSE_TABLE");
+                setPromptTable(foundTable);
+              } else if (info.isFull) {
+                setStep("CHOOSE_TABLE");
+                setSelectedTableId(null);
+                setErrorMsg(`${foundTable.tableNumber} is full (0 seats free).`);
+              } else {
+                setSelectedTableId(initialTableId);
+                setIsSplitGroup(false);
+                setSplitSuffix("");
+                setTargetSessionId(null);
+                setOrderSource("DINE_IN");
+                setStep("SELECT_MENU");
+                setGuestCount(Math.max(1, Math.min(info.avail, 2)));
+              }
+            } else {
+              setStep("CHOOSE_TABLE");
+              setSelectedTableId(null);
             }
           } else {
             setStep("CHOOSE_TABLE");
@@ -246,13 +301,30 @@ export default function ManualOrderModal({
   }, [allProducts, selectedCategoryId, dietFilter, searchQuery]);
 
   // Quick stats for Step 1
-  const freeTablesCount = tables.filter((t) => t.status === "AVAILABLE" && (!t.activeOrdersCount || t.activeOrdersCount === 0)).length;
+  const freeTablesCount = tables.filter((t) => {
+    const info = getTableSeatInfo(t);
+    return !info.isReserved && (t.occupiedSeats || 0) === 0 && (t.activeOrdersCount || 0) === 0;
+  }).length;
   const activeTablesCount = tables.length - freeTablesCount;
 
   // Select Table Action
   const handleSelectTable = (table: TableItem) => {
-    if (table.activeOrdersCount && table.activeOrdersCount > 0) {
+    setErrorMsg(null);
+    const info = getTableSeatInfo(table);
+    const hasActive = (table.activeOrdersCount || 0) > 0;
+
+    if (info.isReserved) {
+      setErrorMsg(`${table.tableNumber} is currently RESERVED. Reset the table first or choose another table.`);
+      return;
+    }
+
+    if (hasActive) {
       setPromptTable(table);
+      return;
+    }
+
+    if (info.avail <= 0) {
+      setErrorMsg(`${table.tableNumber} is completely full (0/${info.cap} seats free).`);
       return;
     }
 
@@ -262,25 +334,32 @@ export default function ManualOrderModal({
     setSplitSuffix("");
     setTargetSessionId(null);
     setOrderSource("DINE_IN");
-    setGuestCount(Math.min(table.capacity || 2, 2));
+    setGuestCount(Math.max(1, Math.min(info.avail, 2)));
     setStep("SELECT_MENU");
   };
 
   // Option 1: Add to Current Order (Re-order for existing family)
   const handleChooseAddToExisting = (table: TableItem) => {
+    setErrorMsg(null);
     setSelectedTableId(table.id);
     setIsSplitGroup(false);
     setSplitSuffix("");
     const existingSessionId = table.activeOrders?.[0]?.sessionId || null;
     setTargetSessionId(existingSessionId);
     setOrderSource("DINE_IN");
-    setGuestCount(Math.min(table.capacity || 2, 2));
+    setGuestCount(getSessionPartySeats(table, existingSessionId));
     setPromptTable(null);
     setStep("SELECT_MENU");
   };
 
   // Option 2: New Group / Split Table (e.g. Table 08-B for sharing table)
   const handleChooseNewSplit = (table: TableItem) => {
+    const info = getTableSeatInfo(table);
+    if (info.avail <= 0) {
+      setErrorMsg(`${table.tableNumber} is full (0 seats free) — cannot seat a new split group.`);
+      return;
+    }
+    setErrorMsg(null);
     setSelectedTableId(table.id);
     setIsSplitGroup(true);
     const count = table.activeOrdersCount || 1;
@@ -288,7 +367,7 @@ export default function ManualOrderModal({
     setSplitSuffix(nextSuffix);
     setTargetSessionId(null);
     setOrderSource("DINE_IN");
-    setGuestCount(Math.min(table.capacity || 2, 2));
+    setGuestCount(Math.max(1, Math.min(info.avail, 2)));
     setPromptTable(null);
     setStep("SELECT_MENU");
   };
@@ -378,8 +457,18 @@ export default function ManualOrderModal({
   const taxAmount = Number(((subtotal * 5) / 100).toFixed(2));
   const grandTotal = Number((subtotal + taxAmount).toFixed(2));
 
-  // Selected Table Details
+  // Selected Table Details & Max Allowed Guests
   const selectedTable = tables.find((t) => t.id === selectedTableId);
+  const selectedTableInfo = getTableSeatInfo(selectedTable);
+  const maxAllowedGuests = useMemo(() => {
+    if (orderSource !== "DINE_IN" || !selectedTable) return 50;
+    if (!isSplitGroup && targetSessionId) {
+      const currentPartySeats = getSessionPartySeats(selectedTable, targetSessionId);
+      const otherOccupied = Math.max(0, selectedTableInfo.occupied - currentPartySeats);
+      return Math.max(currentPartySeats, selectedTableInfo.cap - otherOccupied);
+    }
+    return Math.max(0, selectedTableInfo.avail);
+  }, [orderSource, selectedTable, selectedTableInfo, isSplitGroup, targetSessionId]);
 
   // Handle Place Order Submit
   const handlePlaceOrder = async () => {
@@ -391,6 +480,17 @@ export default function ManualOrderModal({
     if (orderSource === "DINE_IN" && !selectedTableId) {
       setErrorMsg("Please select a table for Dine-In orders.");
       return;
+    }
+
+    if (orderSource === "DINE_IN" && selectedTable) {
+      if (maxAllowedGuests <= 0 || guestCount > maxAllowedGuests) {
+        setErrorMsg(
+          maxAllowedGuests <= 0
+            ? `${selectedTable.tableNumber} has 0 free seats available.`
+            : `Only ${maxAllowedGuests} seat(s) available at ${selectedTable.tableNumber}. Reduce guest count to ${maxAllowedGuests} or choose another table.`
+        );
+        return;
+      }
     }
 
     try {
@@ -589,6 +689,13 @@ export default function ManualOrderModal({
               </button>
             </div>
 
+            {/* Error notice on table selection */}
+            {errorMsg && (
+              <div className="p-3 rounded-2xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
+                {errorMsg}
+              </div>
+            )}
+
             {/* Tables Grid */}
             {loadingData ? (
               <div className="flex flex-col items-center justify-center py-24 text-stone-400 space-y-3">
@@ -604,39 +711,57 @@ export default function ManualOrderModal({
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-4 gap-4 sm:gap-5">
                 {tables.map((table) => {
                   const hasActive = (table.activeOrdersCount || 0) > 0;
-                  const isAvailable = table.status === "AVAILABLE" && !hasActive;
+                  const info = getTableSeatInfo(table);
+                  const isAvailable = !info.isReserved && !hasActive && !info.isFull;
 
                   return (
                     <button
                       key={table.id}
                       type="button"
                       onClick={() => handleSelectTable(table)}
-                      className={`group text-left p-5 sm:p-6 rounded-3xl border-2 transition-all duration-200 flex flex-col justify-between shadow-xs hover:shadow-xl hover:-translate-y-1 active:scale-98 cursor-pointer ${
-                        isAvailable
-                          ? "bg-gradient-to-br from-white via-white to-emerald-50/50 border-emerald-200/90 hover:border-emerald-500 hover:ring-2 hover:ring-emerald-500/10"
-                          : "bg-gradient-to-br from-white via-amber-50/40 to-orange-50/60 border-amber-300 hover:border-amber-500 hover:ring-2 hover:ring-amber-500/15"
+                      disabled={info.isReserved || (!hasActive && info.isFull)}
+                      className={`group text-left p-5 sm:p-6 rounded-3xl border-2 transition-all duration-200 flex flex-col justify-between shadow-xs ${
+                        info.isReserved || (!hasActive && info.isFull)
+                          ? "bg-stone-100 border-stone-200 opacity-60 cursor-not-allowed"
+                          : isAvailable
+                          ? "bg-gradient-to-br from-white via-white to-emerald-50/50 border-emerald-200/90 hover:border-emerald-500 hover:ring-2 hover:ring-emerald-500/10 hover:shadow-xl hover:-translate-y-1 active:scale-98 cursor-pointer"
+                          : info.isFull
+                          ? "bg-gradient-to-br from-white via-red-50/40 to-rose-50/60 border-red-200 hover:border-red-400 hover:shadow-xl hover:-translate-y-1 active:scale-98 cursor-pointer"
+                          : "bg-gradient-to-br from-white via-amber-50/40 to-orange-50/60 border-amber-300 hover:border-amber-500 hover:ring-2 hover:ring-amber-500/15 hover:shadow-xl hover:-translate-y-1 active:scale-98 cursor-pointer"
                       }`}
                     >
                       <div className="space-y-3">
-                        <div className="flex items-center justify-between">
+                        <div className="flex items-center justify-between gap-1.5">
                           <span
                             className={`px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow-2xs ${
-                              isAvailable
+                              info.isReserved
+                                ? "bg-slate-600 text-white"
+                                : info.isFull
+                                ? "bg-red-600 text-white"
+                                : isAvailable
                                 ? "bg-emerald-600 text-white"
                                 : "bg-gradient-to-r from-amber-500 to-orange-500 text-white"
                             }`}
                           >
                             <span
                               className={`w-1.5 h-1.5 rounded-full ${
-                                isAvailable ? "bg-white" : "bg-white animate-pulse"
+                                isAvailable || info.isReserved || info.isFull ? "bg-white" : "bg-white animate-pulse"
                               }`}
                             />
-                            <span>{isAvailable ? "Free" : "Active"}</span>
+                            <span>
+                              {info.isReserved
+                                ? "Reserved"
+                                : info.isFull
+                                ? "Full"
+                                : isAvailable
+                                ? "Free"
+                                : `${info.avail} Free`}
+                            </span>
                           </span>
 
-                          <span className="text-xs font-bold text-stone-500 flex items-center gap-1 bg-stone-100 px-2 py-0.5 rounded-full">
+                          <span className="text-[11px] font-bold text-stone-600 flex items-center gap-1 bg-stone-100 px-2 py-0.5 rounded-full whitespace-nowrap">
                             <Users className="w-3 h-3 text-stone-500" />
-                            {table.capacity}
+                            {info.avail}/{info.cap}
                           </span>
                         </div>
 
@@ -644,13 +769,15 @@ export default function ManualOrderModal({
                           <div className={`text-2xl sm:text-3xl font-black transition-colors ${
                             isAvailable
                               ? "text-stone-900 group-hover:text-emerald-800"
+                              : info.isFull
+                              ? "text-stone-900 group-hover:text-red-700"
                               : "text-stone-900 group-hover:text-amber-800"
                           }`}>
                             {table.tableNumber}
                           </div>
                           <div className="text-xs font-semibold text-stone-500 mt-1 truncate">
                             {hasActive
-                              ? `${table.activeOrdersCount} order(s) dining`
+                              ? `${info.occupied}/${info.cap} seats · ${table.activeOrdersCount} order(s)`
                               : table.floor || "Main Dining"}
                           </div>
                         </div>
@@ -659,9 +786,19 @@ export default function ManualOrderModal({
                       <div className={`mt-6 pt-3 border-t flex items-center justify-between text-xs font-black ${
                         isAvailable
                           ? "border-emerald-100 text-emerald-800"
+                          : info.isFull
+                          ? "border-red-100 text-red-700"
                           : "border-amber-100 text-amber-800"
                       }`}>
-                        <span>{hasActive ? "Add or Split" : "Select"}</span>
+                        <span>
+                          {info.isReserved
+                            ? "Reserved"
+                            : hasActive
+                            ? info.isFull
+                              ? "Add to Bill Only"
+                              : "Add or Split"
+                            : "Select"}
+                        </span>
                         <ArrowRight className="w-4 h-4 transform group-hover:translate-x-1 transition-transform text-[#C9A227]" />
                       </div>
                     </button>
@@ -740,24 +877,37 @@ export default function ManualOrderModal({
               </button>
 
               {/* Option 2: New Group / Split Table */}
-              <button
-                type="button"
-                onClick={() => handleChooseNewSplit(promptTable)}
-                className="w-full p-4 rounded-2xl bg-gradient-to-r from-amber-50 to-orange-50 hover:from-amber-100 hover:to-orange-100 border-2 border-amber-300 hover:border-amber-500 text-left transition flex items-center justify-between group cursor-pointer shadow-xs"
-              >
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="w-2.5 h-2.5 rounded-full bg-amber-600" />
-                    <span className="font-black text-sm text-amber-950">
-                      New Group / Split Table ({promptTable.tableNumber}-B)
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-amber-800 font-medium mt-1 pl-4.5">
-                    Another family sharing this table. Creates a separate bill so payments don't mix!
-                  </p>
-                </div>
-                <ArrowRight className="w-4 h-4 text-amber-700 group-hover:translate-x-1 transition-transform shrink-0" />
-              </button>
+              {(() => {
+                const promptInfo = getTableSeatInfo(promptTable);
+                const canSplit = promptInfo.avail > 0;
+                return (
+                  <button
+                    type="button"
+                    onClick={() => handleChooseNewSplit(promptTable)}
+                    disabled={!canSplit}
+                    className={`w-full p-4 rounded-2xl border-2 text-left transition flex items-center justify-between group shadow-xs ${
+                      canSplit
+                        ? "bg-gradient-to-r from-amber-50 to-orange-50 hover:from-amber-100 hover:to-orange-100 border-amber-300 hover:border-amber-500 cursor-pointer"
+                        : "bg-stone-100 border-stone-200 opacity-60 cursor-not-allowed"
+                    }`}
+                  >
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className={`w-2.5 h-2.5 rounded-full ${canSplit ? "bg-amber-600" : "bg-stone-400"}`} />
+                        <span className={`font-black text-sm ${canSplit ? "text-amber-950" : "text-stone-600"}`}>
+                          New Group / Split Table ({promptTable.tableNumber}-B)
+                        </span>
+                      </div>
+                      <p className={`text-[11px] font-medium mt-1 pl-4.5 ${canSplit ? "text-amber-800" : "text-red-600 font-bold"}`}>
+                        {canSplit
+                          ? `${promptInfo.avail} of ${promptInfo.cap} seat(s) free. Creates a separate bill so payments don't mix!`
+                          : `Table is FULL (${promptInfo.occupied}/${promptInfo.cap} seats occupied). No seats left for a new group.`}
+                      </p>
+                    </div>
+                    <ArrowRight className={`w-4 h-4 shrink-0 ${canSplit ? "text-amber-700 group-hover:translate-x-1 transition-transform" : "text-stone-400"}`} />
+                  </button>
+                );
+              })()}
             </div>
           </div>
         </div>
@@ -799,7 +949,8 @@ export default function ManualOrderModal({
                       <button
                         type="button"
                         onClick={() => setGuestCount(Math.max(1, guestCount - 1))}
-                        className="w-7 h-7 rounded-lg bg-stone-100 hover:bg-stone-200 text-stone-700 font-bold flex items-center justify-center transition cursor-pointer"
+                        disabled={guestCount <= 1}
+                        className="w-7 h-7 rounded-lg bg-stone-100 hover:bg-stone-200 disabled:opacity-40 disabled:cursor-not-allowed text-stone-700 font-bold flex items-center justify-center transition cursor-pointer"
                       >
                         <Minus className="w-3.5 h-3.5" />
                       </button>
@@ -808,11 +959,16 @@ export default function ManualOrderModal({
                       </span>
                       <button
                         type="button"
-                        onClick={() => setGuestCount(guestCount + 1)}
-                        className="w-7 h-7 rounded-lg bg-stone-100 hover:bg-stone-200 text-stone-700 font-bold flex items-center justify-center transition cursor-pointer"
+                        onClick={() => setGuestCount(Math.min(maxAllowedGuests, guestCount + 1))}
+                        disabled={guestCount >= maxAllowedGuests}
+                        className="w-7 h-7 rounded-lg bg-stone-100 hover:bg-stone-200 disabled:opacity-40 disabled:cursor-not-allowed text-stone-700 font-bold flex items-center justify-center transition cursor-pointer"
+                        title={guestCount >= maxAllowedGuests ? `Max ${maxAllowedGuests} seat(s) available` : "Add guest"}
                       >
                         <Plus className="w-3.5 h-3.5" />
                       </button>
+                      <span className="text-[10px] font-bold text-stone-400 whitespace-nowrap">
+                        / {maxAllowedGuests} max
+                      </span>
                     </div>
                   )}
                 </div>

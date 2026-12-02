@@ -48,7 +48,7 @@ export default function SearchBar({
           <button
             type="button"
             onClick={() => setDietFilter("ALL")}
-            className={`flex-1 sm:flex-initial px-3.5 py-2 sm:py-2.5 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+            className={`flex-1 sm:flex-initial px-2.5 sm:px-3.5 py-2 sm:py-2.5 rounded-xl text-xs font-black whitespace-nowrap transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
               dietFilter === "ALL"
                 ? "bg-[#12372A] text-white shadow-xs border border-[#C9A227]/30"
                 : "bg-white text-stone-600 border border-[#E5E2D9] hover:bg-stone-50"
@@ -61,7 +61,7 @@ export default function SearchBar({
           <button
             type="button"
             onClick={() => setDietFilter(dietFilter === "VEG" ? "ALL" : "VEG")}
-            className={`flex-1 sm:flex-initial px-3.5 py-2 sm:py-2.5 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+            className={`flex-1 sm:flex-initial px-2.5 sm:px-3.5 py-2 sm:py-2.5 rounded-xl text-xs font-black whitespace-nowrap transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
               dietFilter === "VEG"
                 ? "bg-emerald-800 text-white shadow-xs border border-emerald-700"
                 : "bg-white text-emerald-800 border border-emerald-300 hover:bg-emerald-50/60"
@@ -88,7 +88,7 @@ export default function SearchBar({
           <button
             type="button"
             onClick={() => setDietFilter(dietFilter === "NON_VEG" ? "ALL" : "NON_VEG")}
-            className={`flex-1 sm:flex-initial px-3.5 py-2 sm:py-2.5 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+            className={`flex-1 sm:flex-initial px-2.5 sm:px-3.5 py-2 sm:py-2.5 rounded-xl text-xs font-black whitespace-nowrap transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
               dietFilter === "NON_VEG"
                 ? "bg-red-800 text-white shadow-xs border border-red-700"
                 : "bg-white text-red-800 border border-red-300 hover:bg-red-50/60"
